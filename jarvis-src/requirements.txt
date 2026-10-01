@@ -1,0 +1,13 @@
+# Базовые зависимости Джарвиса (UI, Fast-Path, TTS edge, STT, OCR).
+# Устанавливаются автоматически при первом запуске (scripts/bootstrap.sh).
+# Сама логика команд работает и на стандартной библиотеке Python 3.10+.
+
+# Быстрый нейросетевой TTS (tts_engine="edge")
+edge-tts>=7.2.0
+
+# Голосовой ввод (STT, офлайн): wake-word «Джарвис» + распознавание команд
+vosk>=0.3.44
+sounddevice>=0.4
+
+# Зрение: локальный OCR (tool look_at_screen)
+rapidocr-onnxruntime>=1.3.0

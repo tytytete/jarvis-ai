@@ -77,22 +77,36 @@
 ## 6. Требования к Коду и Структуре Проекта
 
 ```text
-jarvis/
-├── config/
-│   ├── apps.json            # Кастомные пути к приложениям и алиасы
-│   └── settings.json        # Настройки STT/TTS, горячих клавиш
-├── core/
-│   ├── voice/               # Модули STT и TTS
-│   ├── router.py            # Мгновенный Fast-Path роутер
-│   ├── system_win.py        # Win32 API функции (окна, медиа, процесс)
-│   ├── screen_detector.py   # Детектор мониторов и локальный OCR
-│   └── llm_client.py        # Клиент для связи с API (Tool Calling / JSON parsing)
-├── utils/
-│   └── logger.py            # Логирование действий и ошибок
-├── .env                     # Файл для хранения API-ключей (НЕ пушить в Git)
-├── requirements.txt         # Динамически обновляемый список зависимостей
-├── PROJECT_SPEC.md          # Данный файл (доступен ИИ для модификации)
-└── main.py                  # Главная точка входа, инициализация асинхронного цикла
+jarvis-project/              # корень = то, что видит пользователь (релиз)
+├── Jarvis.app               # macOS-приложение (генерируется, НЕ в git)
+├── jarvis-ui.bat            # Windows-лаунчер (ярлык на рабочий стол)
+├── config/                  # ВСЯ конфигурация, редактируется и из UI
+│   ├── settings.json        # TTS/STT/язык, опционально anymodel_api_key
+│   ├── apps.json            # слова-алиасы приложений («роблокс» → Roblox)
+│   ├── .env                 # API-ключ, модели, таймаут (НЕ пушить в Git)
+│   └── .env.example
+├── github_token.txt         # НЕ пушить в Git
+├── api токен.txt            # НЕ пушить в Git
+└── jarvis-src/              # всё остальное (код)
+    ├── main.py              # точка входа (REPL / --ask / --daemon / --listen / --ui)
+    ├── jarvis               # CLI-лаунчер для разработки
+    ├── core/                # router, llm_client, app_core (фасад), system_*, tools
+    │   └── voice/           # stt.py, tts.py
+    ├── ui/                  # server.py + static/index.html (Web-UI)
+    ├── utils/               # logger, env, fuzzy, simple_math
+    ├── scripts/             # launcher.c, make_mac_app.sh, bootstrap.sh/.bat
+    ├── requirements.txt     # базовые зависимости (edge-tts, vosk, rapidocr)
+    ├── requirements-xtts.txt# тяжёлый XTTS (torch) — опционально
+    ├── PROJECT_SPEC.md      # данный файл
+    ├── .venv/               # создаётся bootstrap при первом запуске (НЕ в git)
+    ├── .cache/              # модели vosk/tts (НЕ в git)
+    ├── voice.mp3            # эталон голоса для XTTS (НЕ в git)
+    └── jarvis.log           # лог (НЕ в git)
+```
+
+Правило путей: `core/config.py` вычисляет `SRC_DIR` (jarvis-src), `ROOT_DIR`
+(корень) и `CONFIG_DIR` (корень/config) — весь код берёт пути только отсюда,
+поэтому папку проекта можно переносить целиком.
 
 
 
@@ -128,10 +142,11 @@ jarvis/
 
 ### 7.4. Быстрый старт
 ```bash
-./jarvis                    # интерактивный REPL (лаунчер сам подхватит .venv)
-./jarvis "открой терминал"
-./jarvis --ask "какая сегодня погода?"
-./jarvis --daemon queue.txt # фон: пиши в queue.txt, ответы в queue.txt.answers
+jarvis-src/jarvis                    # интерактивный REPL (лаунчер сам подхватит .venv)
+jarvis-src/jarvis "открой терминал"
+jarvis-src/jarvis --ask "какая сегодня погода?"
+jarvis-src/jarvis --daemon queue.txt # фон: пиши в queue.txt, ответы в queue.txt.answers
+jarvis-src/jarvis --ui               # Web-UI (или просто открой Jarvis.app)
 ```
 > Всегда запускай через `./jarvis` (или `.venv/bin/python main.py`), а не через
 > системный `python3`: системный Python 3.9 не содержит `torch`, и тогда голос
@@ -353,3 +368,76 @@ unzip -o -q /tmp/vsm.zip -d .cache
 Три разрешённые модели (строгий порядок): `ds/deepseek-v4-flash → ds/deepseek-v4-pro → am/free`.
 Зрение — только локальный OCR (RapidOCR), vision-модель не используется.
 Фолбэк моделей — сразу вправо при ошибке/мусоре, recovery-таймер 5 минут.
+
+---
+
+## 18. Web-UI (чат + визуальное ядро + конфигуратор)
+
+### 18.1. Архитектура
+- **`core/app_core.py` — `JarvisCore`**: единый фасад логики (Router/LLM/System/TTS,
+  история, состояние `idle|thinking|speaking`). Все интерфейсы (CLI, Web-UI,
+  будущие клиенты) обязаны работать через него — тогда новые фичи сами
+  стыкуются со всеми UI.
+- **`ui/server.py`**: локальный HTTP-сервер на stdlib `http.server`
+  (`127.0.0.1:8288`, только localhost). Эндпоинты:
+  - `GET /` — страница чата;
+  - `POST /api/command {text}` → `{answer, state}`;
+  - `GET /api/state` → `{state, model, voice}` (опрос каждые 0.8 с);
+  - `GET /api/config` / `POST /api/config` — чтение/запись конфига.
+- **`ui/static/index.html`**: тёмный интерфейс — чат, анимированное ядро
+  (canvas: пульс ядра, орбитальные кольца, частицы, дуги-сканнеры; цвет/энергия
+  зависят от состояния), выдвижная панель настроек.
+
+### 18.2. Запуск
+```bash
+jarvis-src/jarvis --ui               # сервер + окно UI
+open Jarvis.app                      # как обычное приложение (macOS)
+jarvis-ui.bat                        # Windows (можно вынести ярлык на рабочий стол)
+```
+
+### 18.3. Настройки из UI (горячее применение, без перезапуска)
+- API-ключ, Base URL, таймаут → правка `.env` (только ключи из
+  `EDITABLE_ENV_KEYS`), пересоздание `LLMClient`.
+- Порядок моделей (первая = основная, остальные = fallback вправо) →
+  `ANYMODEL_MODEL` + `ANYMODEL_FALLBACK`.
+- TTS: включение, движок (`say`/`edge`/`xtts`), голос Edge → `config/settings.json`.
+- Защита ключа: UI получает ключ замаскированным (`sk-d…c423`); если значение
+  содержит `…` — ключ не перезаписывается.
+
+### 18.4. Конфиги — только из файлов (2026-10-01)
+- `utils/env.py`: `.env` **переопределяет** переменные шелла (раньше `setdefault`
+  давал приоритет шеллу — отсюда был «призрачный» `cx/gpt-6-luna` из export).
+- Жёсткий whitelist моделей в `core/llm_client.py` (`ALLOWED_MODELS`):
+  любые имена вне `ds/deepseek-v4-flash / ds/deepseek-v4-pro / am/free`
+  отбрасываются при разборе конфига, откуда бы они ни пришли.
+- Запасной источник ключа: если `ANYMODEL_API_KEY` пуст в `.env`, берётся
+  `anymodel_api_key` из `config/settings.json`.
+
+### 18.5. Приложение (запуск по ярлыку) — актуально на 2026-10-01
+- **macOS:** `Jarvis.app` в корне проекта + алиас `/Applications/Jarvis.app`
+  (генерируются `jarvis-src/scripts/make_mac_app.sh`).
+  - Лаунчер — **компилированный C-бинарник** (`scripts/launcher.c`, universal
+    arm64+x86_64, ad-hoc подпись). Скриптовый бандл НЕ получает TCC-доступ к
+    `~/Documents` (`realpath: Operation not permitted`), бинарный — получает.
+  - Корень проекта вычисляется из расположения бандла через `realpath` —
+    папку проекта можно переносить; `/Applications` содержит именно **алиас**
+    (копия бандла сломала бы поиск корня).
+  - Обычный запуск: `exec .venv/bin/python main.py --ui` — процесс приложения
+    и есть сервер: **никакого окна Terminal**, выход из приложения (Cmd+Q)
+    останавливает Джарвиса. В UI есть кнопка «Выключить» (`/api/shutdown`).
+  - Первый запуск (нет `.venv`): лаунчер открывает `scripts/bootstrap.sh`
+    в видимом окне Terminal (один раз, для прогресса установки).
+- **Bootstrap** (`scripts/bootstrap.sh` / `bootstrap.bat`): ищет Python 3.10+
+  → создаёт `.venv` → `pip install -r requirements.txt` → скачивает модель
+  Vosk (не критично) → запускает сервер. XTTS (torch) вынесен в
+  `requirements-xtts.txt` и ставится только при желании.
+- **Windows:** `jarvis-ui.bat` в корне (ПКМ → Отправить → Рабочий стол),
+  при отсутствии `.venv` вызывает `scripts/bootstrap.bat`.
+- `Jarvis.app/` в `.gitignore` (бинарник под машину); в репо — `launcher.c`
+  и генератор.
+
+### 18.6. Редактор слов приложений (2026-10-01)
+- `GET/POST /api/apps` — чтение/запись `config/apps.json` (алиасы).
+- Вкладка настроек UI → «Приложения и слова»: добавление/удаление пар
+  «слово → приложение» («роблокс» → Roblox). Сохранение горячо обновляет
+  `router.aliases` без перезапуска.

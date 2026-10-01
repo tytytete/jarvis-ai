@@ -15,6 +15,10 @@ _EN_WORDS = re.compile(r"[A-Za-z']+")
 
 RECOVERY_INTERVAL = 300  # 5 минут
 
+# Разрешённые модели (ТЗ, раздел 13.2). Другие использовать нельзя:
+# любые имена вне списка отбрасываются при разборе конфига.
+ALLOWED_MODELS = ("ds/deepseek-v4-flash", "ds/deepseek-v4-pro", "am/free")
+
 
 def _looks_like_junk(text):
     if not text or not text.strip():
@@ -53,13 +57,16 @@ class LLMClient:
 
     @staticmethod
     def _parse_models(primary, fallbacks_str):
-        models = [m.strip() for m in primary.split(",") if m.strip()]
+        models = []
+        raw = [m.strip() for m in primary.split(",") if m.strip()]
         if fallbacks_str:
-            for m in fallbacks_str.split(","):
-                m = m.strip()
-                if m and m not in models:
-                    models.append(m)
-        return models or ["ds/deepseek-v4-flash"]
+            raw += [m.strip() for m in fallbacks_str.split(",") if m.strip()]
+        for m in raw:
+            if m in ALLOWED_MODELS and m not in models:
+                models.append(m)
+            elif m not in ALLOWED_MODELS:
+                log.warning("модель %r вне разрешённого списка — пропускаю", m)
+        return models or [ALLOWED_MODELS[0]]
 
     def _post(self, payload):
         """Один запрос к API. Никаких ретраев — переключение модели в ask()."""

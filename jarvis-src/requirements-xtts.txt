@@ -1,0 +1,10 @@
+# XTTS v2 — клонирование голоса из voice.mp3 (tts_engine="xtts").
+# Тяжёлая опция (~2 ГБ модель + torch), поэтому вынесена из requirements.txt.
+# Установка (macOS arm64):
+#   .venv/bin/pip install -r requirements-xtts.txt
+# Важно: torch именно 2.5.1 (на >= 2.9 coqui-tts тянет torchcodec/FFmpeg),
+# transformers < 5 (в 5.x удалён pytorch_utils.isin_mps_friendly).
+torch==2.5.1
+torchaudio==2.5.1
+coqui-tts>=0.27.0
+transformers<5

@@ -90,8 +90,11 @@ class VoiceListener:
         from vosk import KaldiRecognizer
         return KaldiRecognizer(self.model, self.sample_rate)
 
-    def listen_for_wake(self, timeout=None):
-        """Ждёт wake-word. Возвращает текст команды, сказанной сразу после него (или '')."""
+    def listen_for_wake(self, timeout=None, stop_event=None):
+        """Ждёт wake-word. Возвращает текст команды, сказанной сразу после него (или '').
+
+        stop_event: threading.Event для вежливой остановки прослушивания извне.
+        """
         rec = self._recognizer()
         q = queue.Queue()
 
@@ -102,6 +105,8 @@ class VoiceListener:
         try:
             with self._new_stream(callback):
                 while True:
+                    if stop_event is not None and stop_event.is_set():
+                        return None
                     try:
                         data = q.get(timeout=0.2)
                     except queue.Empty:
@@ -126,8 +131,11 @@ class VoiceListener:
             log.warning("listen_for_wake: %s", exc)
             return None
 
-    def listen_for_command(self, initial="", timeout=8.0, silence=1.5):
-        """Слушает команду после пробуждения. Возвращает текст или None."""
+    def listen_for_command(self, initial="", timeout=8.0, silence=1.5, stop_event=None):
+        """Слушает команду после пробуждения. Возвращает текст или None.
+
+        stop_event: threading.Event для вежливой остановки прослушивания извне.
+        """
         rec = self._recognizer()
         q = queue.Queue()
 
@@ -140,6 +148,8 @@ class VoiceListener:
         try:
             with self._new_stream(callback):
                 while True:
+                    if stop_event is not None and stop_event.is_set():
+                        return None
                     try:
                         data = q.get(timeout=0.2)
                     except queue.Empty:

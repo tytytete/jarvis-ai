@@ -278,12 +278,19 @@ def build_parser():
     parser.add_argument("--ask", metavar="ВОПРОС", help="задать вопрос нейросети и выйти")
     parser.add_argument("--daemon", metavar="QUEUE_FILE", help="фоновый режим: очередь из файла")
     parser.add_argument("--listen", action="store_true", help="голосовой режим с wake-word «Джарвис»")
+    parser.add_argument("--ui", action="store_true", help="веб-интерфейс (чат + визуальное ядро + настройки)")
     parser.add_argument("--no-voice", action="store_true", help="не озвучивать ответы")
     return parser
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+
+    if args.ui:
+        from ui.server import run as run_ui
+        run_ui()
+        return
+
     settings = load_settings()
     llm = LLMClient()
     router = Router()
