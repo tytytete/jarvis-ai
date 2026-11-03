@@ -80,6 +80,15 @@ class Handler(BaseHTTPRequestHandler):
                         "current_model": cfg["current_model"], "models": cfg["models"]})
         elif self.path.startswith("/api/apps"):
             self._json({"aliases": core.get_apps()})
+        elif self.path.startswith("/api/events"):
+            from urllib.parse import urlparse, parse_qs
+            q = parse_qs(urlparse(self.path).query)
+            since = (q.get("since") or ["0"])[0]
+            try:
+                since = int(since)
+            except ValueError:
+                since = 0
+            self._json(core.get_events(since))
         else:
             self._json({"error": "not found"}, 404)
 
@@ -144,19 +153,32 @@ class Handler(BaseHTTPRequestHandler):
 def open_ui_window(url):
     """Открывает UI как отдельное окно приложения (без панелей браузера).
 
-    Порядок попыток: Chrome → Edge → браузер по умолчанию (вкладка).
+    macOS: Chrome/Edge запускаются через `/usr/bin/open` (LaunchServices), а НЕ
+    напрямую бинарником. Прямой запуск ломается из-за TCC: наш ad-hoc-подписанный
+    бандл не имеет права писать в профиль Chrome
+    (`SingletonLock: Operation not permitted`), и окно не открывается.
+    Через `open` браузер стартует под своей личностью — как при клике по иконке.
     """
     import shutil
     import subprocess
     import sys
 
     if sys.platform == "darwin":
-        candidates = [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        ]
-    elif sys.platform.startswith("win"):
+        for app in ("Google Chrome", "Microsoft Edge", "Chromium"):
+            if os.path.exists("/Applications/%s.app" % app):
+                try:
+                    rc = subprocess.run(
+                        ["/usr/bin/open", "-na", app, "--args", "--app=%s" % url],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    ).returncode
+                    if rc == 0:
+                        return
+                except OSError:
+                    continue
+        webbrowser.open(url)
+        return
+
+    if sys.platform.startswith("win"):
         pf = os.environ.get("ProgramFiles", r"C:\Program Files")
         pfx = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
         candidates = [

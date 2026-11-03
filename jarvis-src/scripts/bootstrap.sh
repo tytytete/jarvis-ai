@@ -8,6 +8,12 @@ cd "$SRC" || exit 1
 echo "=== Джарвис: первый запуск, установка зависимостей ==="
 echo
 
+# --- 0. Конфиг: создать config/.env из примера, если нет ----------------------
+if [ ! -f ../config/.env ] && [ -f ../config/.env.example ]; then
+    cp ../config/.env.example ../config/.env
+    echo "Создан config/.env из примера — API-ключ впиши в приложении (Настройки)."
+fi
+
 # --- 1. Python 3.10+ -----------------------------------------------------------
 find_python() {
     for c in python3.13 python3.12 python3.11 python3.10 python3 \

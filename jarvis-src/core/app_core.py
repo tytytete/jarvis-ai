@@ -49,10 +49,50 @@ class JarvisCore:
         # Флаги состояния для визуального ядра UI
         self.state = "idle"            # idle | thinking | speaking
         self._state_lock = threading.Lock()
+        # Журнал диалога для UI (и текстовые, и голосовые реплики)
+        self.events = []
+        self._event_id = 0
+        self._events_lock = threading.Lock()
+        # Скриншоты, использованные в текущем ходу (для показа в UI)
+        self._turn_images = []
+        self._turn_lock = threading.Lock()
+        self._max_events = 300
+        from core.tools import set_image_sink
+        set_image_sink(self._on_image)
         # Фоновая прослушка wake-word «Джарвис»
         self.listening_enabled = bool(self.settings.get("listening_enabled"))
         self._listener_thread = None
         self._listener_stop = threading.Event()
+
+    # --- журнал событий для UI -------------------------------------------------
+
+    def _on_image(self, data_url):
+        """Колбэк из tools: использованный скриншот складываем в текущий ход."""
+        with self._turn_lock:
+            if data_url not in self._turn_images:
+                self._turn_images.append(data_url)
+
+    def log_event(self, role, text, source="text", images=None):
+        with self._events_lock:
+            self._event_id += 1
+            event = {
+                "id": self._event_id,
+                "role": role,          # user | assistant
+                "text": text or "",
+                "source": source,      # text | voice
+                "images": list(images or []),
+                "ts": time.strftime("%H:%M:%S"),
+            }
+            self.events.append(event)
+            if len(self.events) > self._max_events:
+                self.events = self.events[-self._max_events:]
+            return event
+
+    def get_events(self, since=0):
+        with self._events_lock:
+            new = [e for e in self.events if e["id"] > int(since or 0)]
+            last = self.events[-1]["id"] if self.events else 0
+        return {"events": new, "last": last}
 
     # --- состояние для визуализации -------------------------------------------
 
@@ -120,7 +160,7 @@ class JarvisCore:
                 if self.voice:
                     speak("До связи!")
                 break
-            self.dispatch(command)
+            self.dispatch(command, source="voice")
 
     def _disable_listening(self):
         self.listening_enabled = False
@@ -158,9 +198,16 @@ class JarvisCore:
 
     # --- обработка команд ------------------------------------------------------
 
-    def dispatch(self, text):
-        """Fast-Path → локально, иначе Slow-Path → LLM. Возвращает текст ответа."""
+    def dispatch(self, text, source="text"):
+        """Fast-Path → локально, иначе Slow-Path → LLM. Возвращает текст ответа.
+
+        source: "text" (ввод в UI/CLI) или "voice" (распознана речь).
+        Все реплики пишутся в журнал событий (их показывает UI).
+        """
         from main import dispatch  # импорт здесь, чтобы не было циклов
+        with self._turn_lock:
+            self._turn_images = []  # начинаем новый ход — обнуляем скриншоты
+        user_event = self.log_event("user", text, source=source)
         self.set_state("thinking")
         try:
             answer = dispatch(
@@ -171,6 +218,15 @@ class JarvisCore:
             self.set_state("speaking" if self.voice else "idle")
         if answer is None:
             answer = "До связи!"
+        with self._turn_lock:
+            shots = list(self._turn_images)
+        # скриншоты хода прикрепляем к реплике пользователя
+        with self._events_lock:
+            for e in self.events:
+                if e["id"] == user_event["id"]:
+                    e["images"] = shots
+                    break
+        self.log_event("assistant", answer, source=source)
         threading.Timer(2.0, lambda: self.set_state("idle")).start()
         return answer
 
@@ -192,13 +248,23 @@ class JarvisCore:
         env_values: dict ключей .env (только EDITABLE_ENV_KEYS).
         settings_values: dict ключей config/settings.json.
         """
+        changed_env = False
+        if env_values:
+            clean = {k: str(v).strip() for k, v in env_values.items()
+                     if k in EDITABLE_ENV_KEYS}
+            if clean:
+                _write_env(clean)
+                os.environ.update(clean)
+                changed_env = True
         if settings_values:
             self.settings.update(settings_values)
             _write_json(SETTINGS_PATH, self.settings)
             self.voice = bool(self.settings.get("tts_enabled", self.voice))
             self.apply_listening(self.settings.get("listening_enabled", False))
+        # пересоздаём клиент, чтобы применились новый ключ/модели/таймаут и vision_models
+        if changed_env or settings_values:
             with self._llm_lock:
-                self.llm = LLMClient()  # vision_models и др. читаются из settings
+                self.llm = LLMClient()
         return self.get_config()
 
     # --- алиасы приложений ---------------------------------------------------

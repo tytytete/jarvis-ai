@@ -8,10 +8,13 @@
 По умолчанию `auto` = edge → фолбэк на say. Озвучка идёт в фоновом потоке.
 """
 import os
+import queue
+import re
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 
 from utils.logger import get_logger
 
@@ -30,6 +33,25 @@ _engine = None
 _engine_failed = False
 _engine_lock = threading.Lock()
 
+# «Предохранитель» для edge-tts: если сервис недоступен (403 и т.п.) — не
+# тратим время на повторные попытки перед каждой фразой, сразу говорим через say.
+EDGE_COOLDOWN = 600  # 10 минут
+_edge_down_until = 0.0
+_edge_lock = threading.Lock()
+
+
+def _edge_available():
+    with _edge_lock:
+        return time.time() >= _edge_down_until
+
+
+def _edge_mark_down(reason=""):
+    global _edge_down_until
+    with _edge_lock:
+        _edge_down_until = time.time() + EDGE_COOLDOWN
+    log.warning("edge-tts недоступен%s — %d мин озвучиваем через say",
+                (": " + str(reason)) if reason else "", EDGE_COOLDOWN // 60)
+
 
 def _load_settings():
     from core.config import load_settings
@@ -38,11 +60,19 @@ def _load_settings():
 
 # --- macOS say ---------------------------------------------------------------
 
-def _say(text):
+def _say(text, rate=0):
     if shutil.which("say") is None:
         return False
     try:
-        subprocess.Popen(["say", text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cmd = ["say"]
+        try:
+            rate = int(rate or 0)
+        except (TypeError, ValueError):
+            rate = 0
+        if rate > 0:
+            cmd += ["-r", str(rate)]
+        cmd.append(text)
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return True
     except OSError:
         return False
@@ -50,23 +80,46 @@ def _say(text):
 
 # --- Microsoft Edge TTS ------------------------------------------------------
 
-def _edge_synthesize(text, voice, out_path):
+def _edge_synthesize(text, voice, out_path, rate="+0%"):
     import asyncio
     import edge_tts
 
     async def go():
-        last = None
-        # 2 попытки: edge-tts либо отвечает сразу, либо быстро падает → скорее фолбэк на say
-        for attempt in range(2):
-            try:
-                await edge_tts.Communicate(text, voice).save(out_path)
-                return
-            except Exception as exc:
-                last = exc
-                await asyncio.sleep(0.4 * (attempt + 1))
-        raise last or RuntimeError("edge-tts failed")
+        await edge_tts.Communicate(text, voice, rate=rate).save(out_path)
 
     asyncio.run(go())
+
+
+def _split_sentences(text, max_len=160):
+    """Режет ответ на фразы (по предложениям), чтобы озвучка начиналась раньше.
+
+    Обычные предложения НЕ склеиваются (иначе первый звук ждёт синтеза всего
+    ответа); склеиваем только совсем короткие обрывки (<24 символов).
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+    parts = [p.strip() for p in re.split(r"(?<=[.!?…:;])\s+", text) if p.strip()]
+    chunks = []
+    for part in parts:
+        if chunks and len(chunks[-1]) < 24 and len(chunks[-1]) + 1 + len(part) <= max_len:
+            chunks[-1] += " " + part
+        else:
+            chunks.append(part)
+    # слишком длинные фразы режем по запятым/пробелам
+    out = []
+    for chunk in chunks:
+        while len(chunk) > max_len:
+            cut = chunk.rfind(",", 0, max_len)
+            if cut < 40:
+                cut = chunk.rfind(" ", 0, max_len)
+            if cut < 40:
+                cut = max_len
+            out.append(chunk[:cut + 1].strip())
+            chunk = chunk[cut + 1:].strip()
+        if chunk:
+            out.append(chunk)
+    return out or [text]
 
 
 # --- XTTS v2 (медленный, для клонированного голоса) -------------------------
@@ -75,6 +128,7 @@ class _XttsEngine:
     def __init__(self):
         self._tts = None
         self._device = None
+        self._synth_lock = threading.Lock()
 
     def _ensure(self):
         if self._tts is not None:
@@ -96,14 +150,21 @@ class _XttsEngine:
             self._tts = None
             return False
 
-    def synthesize(self, text, out_path, reference_voice, language):
+    def synthesize(self, text, out_path, reference_voice, language, speed=1.0):
         if not self._ensure():
             return False
         try:
-            kwargs = {"text": text, "language": language, "file_path": out_path}
-            if reference_voice and os.path.exists(reference_voice):
-                kwargs["speaker_wav"] = reference_voice
-            self._tts.tts_to_file(**kwargs)
+            with self._synth_lock:
+                kwargs = {"text": text, "language": language, "file_path": out_path}
+                if reference_voice and os.path.exists(reference_voice):
+                    kwargs["speaker_wav"] = reference_voice
+                try:
+                    speed = float(speed or 1.0)
+                except (TypeError, ValueError):
+                    speed = 1.0
+                if speed != 1.0:
+                    kwargs["speed"] = speed
+                self._tts.tts_to_file(**kwargs)
             return os.path.exists(out_path) and os.path.getsize(out_path) > 0
         except Exception as exc:
             log.warning("XTTS: ошибка синтеза — %s", exc)
@@ -143,7 +204,8 @@ def _synth_to_temp(text, settings):
     os.close(fd)
     try:
         voice = settings.get("tts_edge_voice") or DEFAULT_EDGE_VOICE
-        _edge_synthesize(text, voice, out_path)
+        rate = settings.get("tts_edge_rate") or "+0%"
+        _edge_synthesize(text, voice, out_path, rate=rate)
         return out_path if os.path.getsize(out_path) > 0 else None
     except Exception as exc:
         log.warning("edge-tts недоступен: %s", exc)
@@ -154,48 +216,144 @@ def _synth_to_temp(text, settings):
         return None
 
 
+def _edge_speak(text, settings):
+    """Конвейер: синтез следующего куска идёт параллельно проигрыванию текущего.
+
+    Возвращает (played_any, rest_text): rest_text нужно озвучить через say,
+    если edge упал на середине/в начале.
+    """
+    chunks = _split_sentences(text)
+    if not chunks:
+        return False, ""
+
+    files = queue.Queue(maxsize=2)
+    state = {"failed_at": None}
+
+    def producer():
+        for idx, chunk in enumerate(chunks):
+            path = _synth_to_temp(chunk, settings)
+            if path is None:
+                state["failed_at"] = idx
+                files.put(None)
+                return
+            files.put((idx, path))
+        files.put(None)
+
+    threading.Thread(target=producer, daemon=True).start()
+
+    played_any = False
+    while True:
+        item = files.get()
+        if item is None:
+            break
+        _, path = item
+        played_any = True
+        try:
+            _play(path)
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    failed_at = state["failed_at"]
+    if failed_at is not None:
+        return played_any, " ".join(chunks[failed_at:])
+    return played_any, ""
+
+
+def _xtts_speak(text, settings, eng):
+    """Конвейер для XTTS: играем фразу, пока синтезируется следующая.
+
+    Возвращает (played_any, rest_text) — остаток на фолбэк say.
+    """
+    chunks = _split_sentences(text, max_len=120)
+    if not chunks:
+        return False, ""
+
+    ref = settings.get("tts_reference_voice") or DEFAULT_VOICE
+    language = settings.get("tts_language") or "ru"
+    speed = settings.get("tts_xtts_speed") or 1.0
+
+    files = queue.Queue(maxsize=2)
+    state = {"failed_at": None}
+
+    def producer():
+        for idx, chunk in enumerate(chunks):
+            fd, path = tempfile.mkstemp(suffix=".wav")
+            os.close(fd)
+            if not eng.synthesize(chunk, path, ref, language, speed=speed):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                state["failed_at"] = idx
+                files.put(None)
+                return
+            files.put((idx, path))
+        files.put(None)
+
+    threading.Thread(target=producer, daemon=True).start()
+
+    played_any = False
+    while True:
+        item = files.get()
+        if item is None:
+            break
+        _, path = item
+        played_any = True
+        try:
+            _play(path)
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    failed_at = state["failed_at"]
+    if failed_at is not None:
+        return played_any, " ".join(chunks[failed_at:])
+    return played_any, ""
+
+
 def _speak_worker(text):
     settings = _load_settings()
     engine = (settings.get("tts_engine") or "say").lower()
+    say_rate = settings.get("tts_say_rate") or 0
 
-    # 1) edge — нейросетевой голос (opt-in), иначе фолбэк на say
-    if engine == "edge":
-        out_path = _synth_to_temp(text, settings)
-        if out_path:
-            try:
-                _play(out_path)
-                return
-            finally:
-                try:
-                    os.remove(out_path)
-                except OSError:
-                    pass
-        _say(text)
+    # 1) edge — нейросетевой голос (opt-in), иначе фолбэк на say.
+    #    Если недавно был сбой — сразу say, без ожидания таймаутов edge.
+    if engine in ("edge", "auto") and _edge_available():
+        played, rest = _edge_speak(text, settings)
+        if played and not rest:
+            return
+        if not played:
+            _edge_mark_down("нет ответа")
+        if rest:
+            _say(rest, say_rate)
+            return
+        if not played:
+            _say(text, say_rate)
         return
 
-    # 2) xtts — клонированный голос (opt-in, медленный), иначе say
+    # 2) xtts — клонированный голос (opt-in), конвейер по предложениям
     if engine == "xtts":
-        ref = settings.get("tts_reference_voice") or DEFAULT_VOICE
-        language = settings.get("tts_language") or "ru"
         eng = _get_engine()
         if eng is not None:
-            fd, out_path = tempfile.mkstemp(suffix=".wav")
-            os.close(fd)
-            try:
-                if eng.synthesize(text, out_path, ref, language):
-                    _play(out_path)
-                    return
-            finally:
-                try:
-                    os.remove(out_path)
-                except OSError:
-                    pass
+            played, rest = _xtts_speak(text, settings, eng)
+            if played and not rest:
+                return
+            if rest:
+                _say(rest, say_rate)
+                return
+            if played:
+                return
         log.warning("XTTS недоступен — фолбэк на say")
-        _say(text)
+        _say(text, say_rate)
         return
 
     # 3) say / auto — системный голос (мгновенно, офлайн)
-    _say(text)
+    _say(text, say_rate)
 
 
 def speak(text, block=False):
@@ -210,9 +368,25 @@ def speak(text, block=False):
 
 
 def preload():
-    """Предзагрузка нужна только для медленного XTTS; для edge/say — не требуется."""
+    """Предзагрузка для медленного XTTS + прогрев первого синтеза."""
     settings = _load_settings()
     if (settings.get("tts_engine") or "say").lower() == "xtts":
-        threading.Thread(target=_get_engine, daemon=True).start()
+        def warm():
+            eng = _get_engine()
+            if eng is None:
+                return
+            fd, path = tempfile.mkstemp(suffix=".wav")
+            os.close(fd)
+            try:
+                eng.synthesize("Привет.", path,
+                               settings.get("tts_reference_voice") or DEFAULT_VOICE,
+                               settings.get("tts_language") or "ru")
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            log.info("XTTS: прогрев завершён")
+        threading.Thread(target=warm, daemon=True).start()
         return True
     return False

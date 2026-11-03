@@ -3,6 +3,11 @@ REM Первый запуск Джарвиса на Windows: venv + зависи
 setlocal
 cd /d "%~dp0.."
 
+if not exist "..\config\.env" if exist "..\config\.env.example" (
+  copy "..\config\.env.example" "..\config\.env" >nul
+  echo Создан config\.env из примера — API-ключ впиши в приложении ^(Настройки^).
+)
+
 where python >nul 2>nul
 if errorlevel 1 (
   echo ОШИБКА: не найден Python. Установи Python 3.10+ с https://www.python.org/downloads/

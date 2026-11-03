@@ -30,6 +30,23 @@ HOME = os.path.expanduser("~")
 # OCR лениво грузится один раз
 _OCR = None
 
+# Приёмник использованных скриншотов (для показа в UI). Задаётся из app_core.
+_image_sink = None
+
+
+def set_image_sink(fn):
+    """Регистрирует колбэк fn(data_url) — куда складывать скриншоты для UI."""
+    global _image_sink
+    _image_sink = fn
+
+
+def _emit_image(data_url):
+    if _image_sink is not None:
+        try:
+            _image_sink(data_url)
+        except Exception as exc:  # не ломаем инструмент из-за UI
+            log.warning("image sink: %s", exc)
+
 
 def _clean(text):
     text = html_lib.unescape(text or "")
@@ -267,6 +284,11 @@ def _look_at_screen(question=""):
         return ("Не удалось сделать скриншот. Дай терминалу право «Запись экрана»: "
                 "Системные настройки → Конфиденциальность и безопасность → Запись экрана.")
     try:
+        try:
+            with open(path, "rb") as f:
+                _emit_image("data:image/png;base64," + base64.b64encode(f.read()).decode("ascii"))
+        except OSError:
+            pass
         text = _ocr_text(path)
         if text:
             return "Текст на экране:\n" + text
@@ -287,8 +309,10 @@ def _look_at_screen_vision():
     try:
         with open(path, "rb") as f:
             encoded = base64.b64encode(f.read()).decode("ascii")
+        data_url = "data:image/png;base64," + encoded
+        _emit_image(data_url)
         return {
-            "__image__": "data:image/png;base64," + encoded,
+            "__image__": data_url,
             "text": "Скриншот экрана приложен — посмотри на изображение сам.",
         }
     finally:

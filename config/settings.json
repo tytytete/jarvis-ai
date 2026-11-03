@@ -1,8 +1,11 @@
 {
   "tts_enabled": true,
   "listening_enabled": true,
-  "tts_engine": "edge",
+  "tts_engine": "xtts",
   "tts_edge_voice": "ru-RU-DmitryNeural",
+  "tts_edge_rate": "+10%",
+  "tts_xtts_speed": 1,
+  "tts_say_rate": 0,
   "tts_reference_voice": "voice.mp3",
   "tts_language": "ru",
   "stt_model_path": ".cache/vosk-model-small-ru-0.22",
@@ -10,6 +13,6 @@
   "log_level": "INFO",
   "vision_models": [
     "am/free",
-    "ag/gemini-3.1-flash-lite-preview"
+    "cx/gpt-6-luna"
   ]
 }

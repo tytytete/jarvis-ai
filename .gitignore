@@ -28,3 +28,4 @@ voice.mp3
 
 # Локальный .app-бандл (содержит абсолютный путь машины; генерируется scripts/make_mac_app.sh)
 Jarvis.app/
+dist/
