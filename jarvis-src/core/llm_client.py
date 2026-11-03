@@ -6,6 +6,7 @@ import time
 import urllib.error
 import urllib.request
 
+from core.config import load_settings
 from utils.logger import get_logger
 
 log = get_logger("llm")
@@ -15,9 +16,14 @@ _EN_WORDS = re.compile(r"[A-Za-z']+")
 
 RECOVERY_INTERVAL = 300  # 5 минут
 
-# Разрешённые модели (ТЗ, раздел 13.2). Другие использовать нельзя:
-# любые имена вне списка отбрасываются при разборе конфига.
-ALLOWED_MODELS = ("ds/deepseek-v4-flash", "ds/deepseek-v4-pro", "am/free")
+# Модели, которые умеют «видеть» (image input). Список настраивается в
+# config/settings.json → "vision_models"; можно менять из UI без перезапуска.
+DEFAULT_VISION_MODELS = [
+    "am/free",
+    "ag/gemini-3.1-flash-lite-preview",
+    "cx/gpt-6-luna",
+]
+DEFAULT_MODEL = "ds/deepseek-v4-flash"
 
 
 def _looks_like_junk(text):
@@ -45,9 +51,10 @@ class LLMClient:
         self.timeout = int(timeout or os.getenv("LLM_TIMEOUT", "45"))
 
         self.models = self._parse_models(
-            model or os.getenv("ANYMODEL_MODEL", "ds/deepseek-v4-flash"),
+            model or os.getenv("ANYMODEL_MODEL", DEFAULT_MODEL),
             os.getenv("ANYMODEL_FALLBACK", "ds/deepseek-v4-pro,am/free"),
         )
+        self.vision_models = self._load_vision_models()
 
         self._model_idx = 0
         self._lock = threading.Lock()
@@ -57,16 +64,27 @@ class LLMClient:
 
     @staticmethod
     def _parse_models(primary, fallbacks_str):
+        """Любые имена моделей из конфига (без whitelist)."""
         models = []
-        raw = [m.strip() for m in primary.split(",") if m.strip()]
-        if fallbacks_str:
-            raw += [m.strip() for m in fallbacks_str.split(",") if m.strip()]
-        for m in raw:
-            if m in ALLOWED_MODELS and m not in models:
+        for m in [x.strip() for x in primary.split(",") if x.strip()]:
+            if m not in models:
                 models.append(m)
-            elif m not in ALLOWED_MODELS:
-                log.warning("модель %r вне разрешённого списка — пропускаю", m)
-        return models or [ALLOWED_MODELS[0]]
+        if fallbacks_str:
+            for m in [x.strip() for x in fallbacks_str.split(",") if x.strip()]:
+                if m not in models:
+                    models.append(m)
+        return models or [DEFAULT_MODEL]
+
+    @staticmethod
+    def _load_vision_models():
+        configured = load_settings().get("vision_models")
+        if isinstance(configured, list):
+            return [str(m).strip() for m in configured if str(m).strip()]
+        return list(DEFAULT_VISION_MODELS)
+
+    def is_vision_model(self, model=None):
+        model = model or self._current_model()
+        return model in self.vision_models
 
     def _post(self, payload):
         """Один запрос к API. Никаких ретраев — переключение модели в ask()."""
@@ -209,6 +227,7 @@ class LLMClient:
                                     "все модели исчерпаны", total_attempts, 200)
 
             # tool execution
+            vision = self.is_vision_model(current_model)
             for fc in function_calls:
                 name = fc.get("name")
                 call_id = fc.get("call_id")
@@ -216,7 +235,21 @@ class LLMClient:
                     args = json.loads(fc.get("arguments") or "{}")
                 except (json.JSONDecodeError, TypeError):
                     args = {}
-                output = tool_executor(name, args) if tool_executor else "инструмент недоступен"
+                output = "инструмент недоступен"
+                image_url = None
+                if tool_executor:
+                    try:
+                        output = tool_executor(name, args, vision=vision)
+                    except TypeError as exc:
+                        # Старые исполнители без параметра vision
+                        if "vision" not in str(exc):
+                            raise
+                        output = tool_executor(name, args)
+                # Модель со зрением: инструмент вернул изображение — отдаём его
+                # модели как image input, чтобы она «посмотрела» сама.
+                if isinstance(output, dict) and output.get("__image__"):
+                    image_url = output["__image__"]
+                    output = output.get("text") or "Скриншот приложен."
                 log.info("tool call [%s]: %s(%s)", current_model, name,
                          json.dumps(args, ensure_ascii=False)[:100])
                 messages.append({
@@ -227,6 +260,15 @@ class LLMClient:
                     "type": "function_call_output", "call_id": call_id,
                     "output": output,
                 })
+                if image_url:
+                    messages.append({
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text",
+                             "text": "Вот скриншот экрана (только что сделан)."},
+                            {"type": "input_image", "image_url": image_url},
+                        ],
+                    })
 
         return self._result(False, self._fallback_message(), "превышено число rounds",
                             total_attempts, 200)

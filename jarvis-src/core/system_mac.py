@@ -63,6 +63,31 @@ class MacSystem(BaseSystem):
             return True
         return self._osascript(f'tell application "{name}" to quit')
 
+    def close_all_apps(self, keep=()):
+        keep = {str(x).lower() for x in (keep or ())}
+        script = (
+            'tell application "System Events" to get name of every process '
+            'whose background only is false'
+        )
+        ok, out, _ = self._run(["osascript", "-e", script])
+        if not ok:
+            return False
+        names = [line.strip() for line in out.splitlines() if line.strip()]
+        # AppleScript возвращает строку типа "Finder, Terminal"; разбиваем по запятой.
+        if len(names) == 1 and "," in names[0]:
+            names = [p.strip() for p in names[0].split(",")]
+        success = False
+        for name in names:
+            if not name:
+                continue
+            if name.lower() in keep:
+                continue
+            if name.lower() == "finder" or name.lower() in ("loginwindow",):
+                continue
+            if self._osascript(f'tell application "{name}" to quit'):
+                success = True
+        return success
+
     def search_application(self, name):
         query = f'kMDItemKind == "Application" && kMDItemDisplayName == "*{name}*"c'
         ok, out, _ = self._run(["mdfind", query])
@@ -148,6 +173,9 @@ class MacSystem(BaseSystem):
         return self._osascript(
             f"set volume output volume (output volume of (get volume settings) - {step})"
         )
+
+    def volume_max(self):
+        return self._osascript("set volume output volume 100")
 
     def mute(self):
         return self._osascript("set volume with output muted")

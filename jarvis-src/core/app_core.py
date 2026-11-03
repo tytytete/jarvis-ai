@@ -113,7 +113,20 @@ class JarvisCore:
                 continue
 
             log.info("голосовая команда: %s", command)
+            if self.router.route(command).get("intent") == Router.INTENT_EXIT:
+                log.info("голосовой выход — останавливаю прослушку")
+                self._disable_listening()
+                from core.voice.tts import speak
+                if self.voice:
+                    speak("До связи!")
+                break
             self.dispatch(command)
+
+    def _disable_listening(self):
+        self.listening_enabled = False
+        self._listener_stop.set()
+        self.settings["listening_enabled"] = False
+        _write_json(SETTINGS_PATH, self.settings)
 
     def start_listening(self):
         """Запускает фоновую прослушку wake-word (идемпотентно)."""
@@ -179,18 +192,13 @@ class JarvisCore:
         env_values: dict ключей .env (только EDITABLE_ENV_KEYS).
         settings_values: dict ключей config/settings.json.
         """
-        if env_values:
-            clean = {k: str(v).strip() for k, v in env_values.items()
-                     if k in EDITABLE_ENV_KEYS}
-            _write_env(clean)
-            os.environ.update(clean)
-            with self._llm_lock:
-                self.llm = LLMClient()  # пересоздаём: ключ/модели/таймаут
         if settings_values:
             self.settings.update(settings_values)
             _write_json(SETTINGS_PATH, self.settings)
             self.voice = bool(self.settings.get("tts_enabled", self.voice))
             self.apply_listening(self.settings.get("listening_enabled", False))
+            with self._llm_lock:
+                self.llm = LLMClient()  # vision_models и др. читаются из settings
         return self.get_config()
 
     # --- алиасы приложений ---------------------------------------------------

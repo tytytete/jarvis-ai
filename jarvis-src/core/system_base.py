@@ -31,5 +31,13 @@ class BaseSystem(ABC):
         ...
 
     @abstractmethod
+    def volume_max(self) -> bool:
+        ...
+
+    @abstractmethod
+    def close_all_apps(self, keep=()) -> bool:
+        ...
+
+    @abstractmethod
     def mute(self) -> bool:
         ...

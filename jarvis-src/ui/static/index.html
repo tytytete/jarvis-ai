@@ -155,8 +155,13 @@
       <input id="cfgTimeout" type="number" min="5" max="300">
     </div>
     <div class="field">
+      <label>Модели со зрением (через запятую)</label>
+      <input id="cfgVision" placeholder="am/free, ag/gemini-3.1-flash-lite-preview">
+      <div class="hint">Для этих моделей look_at_screen отдаёт картинку напрямую (без OCR).</div>
+    </div>
+    <div class="field">
       <label>Порядок моделей (первая — основная, дальше fallback вправо)</label>
-      <div class="hint">Разрешены только: ds/deepseek-v4-flash, ds/deepseek-v4-pro, am/free. Чужие имена отбрасываются.</div>
+      <div class="hint">Любые модели anymodel. Модели со зрением смотри в поле «Модели со зрением».</div>
       <div id="modelList"></div>
       <div style="display:flex; gap:8px;">
         <button id="addModel" style="flex:1; background:none; border:1px dashed var(--line); border-radius:8px; color:var(--dim); padding:6px; cursor:pointer;">+ модель</button>
@@ -405,6 +410,7 @@ async function loadConfig() {
   document.getElementById('cfgApiKey').value = j.env.ANYMODEL_API_KEY || '';
   document.getElementById('cfgBaseUrl').value = j.env.ANYMODEL_BASE_URL || '';
   document.getElementById('cfgTimeout').value = j.env.LLM_TIMEOUT || 45;
+  document.getElementById('cfgVision').value = (j.settings.vision_models || []).join(', ');
   document.getElementById('cfgTtsEnabled').value = String(j.settings.tts_enabled !== false);
   document.getElementById('cfgListening').value = String(j.settings.listening_enabled === true);
   document.getElementById('cfgTtsEngine').value = j.settings.tts_engine || 'say';
@@ -426,10 +432,11 @@ document.getElementById('saveCfg').onclick = async () => {
       LLM_TIMEOUT: document.getElementById('cfgTimeout').value || '45'
     },
     settings: {
-      listening_enabled: document.getElementById('cfgListening').value === 'true',
       tts_enabled: document.getElementById('cfgTtsEnabled').value === 'true',
       tts_engine: document.getElementById('cfgTtsEngine').value,
-      tts_edge_voice: document.getElementById('cfgTtsEdgeVoice').value.trim()
+      tts_edge_voice: document.getElementById('cfgTtsEdgeVoice').value.trim(),
+      vision_models: document.getElementById('cfgVision').value
+        .split(',').map(s => s.trim()).filter(Boolean)
     }
   };
   const r = await fetch('/api/config', {

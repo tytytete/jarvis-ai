@@ -3,6 +3,7 @@
 Каждый инструмент: (1) JSON-схема для API, (2) функция-исполнитель
 `executor(name, arguments_dict) -> str`. Модель сама выбирает, что вызвать.
 """
+import base64
 import datetime
 import html as html_lib
 import json
@@ -174,6 +175,9 @@ def _calculate(expression):
 
 
 def _run_shell(command, timeout=30):
+    blocked = _blocked_shell(command)
+    if blocked:
+        return blocked
     try:
         proc = subprocess.run(
             ["/bin/zsh", "-lc", command],
@@ -188,6 +192,30 @@ def _run_shell(command, timeout=30):
         return "Команда превысила лимит времени (%ds)." % timeout
     except OSError as exc:
         return "Не удалось выполнить команду: %s" % exc
+
+
+def _blocked_shell(command):
+    """Блокирует деструктивные/системные команды, которые не должен вызывать ИИ."""
+    c = (command or "").strip()
+    if not c:
+        return "Пустая команда."
+    tokens = [t for t in re.split(r"[\s;&|()><]+", c) if t]
+    if not tokens:
+        return "Пустая команда."
+
+    destructive = {
+        "shutdown", "reboot", "halt", "poweroff", "init", "launchctl",
+        "sudo", "kill", "killall",
+        "pkill", "taskkill", "format", "diskutil", "dd", "mkfs",
+        "fsck", "osascript", "scutil", "networksetup", "systemsetup",
+        "bless", "nvram", "reboot", "loginwindow", "umount", "mount",
+    }
+    for tok in tokens:
+        base = os.path.basename(tok)
+        if base in destructive:
+            return ("Команда «%s» заблокирована из соображений безопасности. "
+                    "Это действие не выполняется." % base)
+    return None
 
 
 # --- зрение (OCR локально, без API и токенов) -------------------------------
@@ -243,6 +271,26 @@ def _look_at_screen(question=""):
         if text:
             return "Текст на экране:\n" + text
         return "На экране не распознано текста."
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _look_at_screen_vision():
+    """Скриншот как изображение — для моделей со зрением (без OCR)."""
+    path = _screenshot()
+    if path is None:
+        return ("Не удалось сделать скриншот. Дай приложению право «Запись экрана»: "
+                "Системные настройки → Конфиденциальность и безопасность → Запись экрана.")
+    try:
+        with open(path, "rb") as f:
+            encoded = base64.b64encode(f.read()).decode("ascii")
+        return {
+            "__image__": "data:image/png;base64," + encoded,
+            "text": "Скриншот экрана приложен — посмотри на изображение сам.",
+        }
     finally:
         try:
             os.remove(path)
@@ -354,7 +402,11 @@ TOOL_SPECS = [
     {
         "type": "function",
         "name": "run_shell",
-        "description": "Выполняет shell-команду в zsh и возвращает вывод. Используй осторожно и только по явной просьбе пользователя.",
+        "description": (
+            "Выполняет shell-команду в zsh на macOS и возвращает вывод. "
+            "Запрещено вызывать системные/деструктивные команды (shutdown, reboot, kill, rm, sudo и т.п.). "
+            "Используй только безопасные команды: find, ls, mkdir, open, mdfind, afplay и др."
+        ),
         "parameters": {
             "type": "object",
             "properties": {"command": {"type": "string"}},
@@ -364,7 +416,11 @@ TOOL_SPECS = [
     {
         "type": "function",
         "name": "look_at_screen",
-        "description": "Делает скриншот и возвращает распознанный текст с экрана (локальный OCR, без API).",
+        "description": (
+            "Смотрит на экран пользователя. Если модель умеет видеть — вернёт "
+            "изображение экрана; иначе — распознанный локальным OCR текст. "
+            "Используй, когда нужно понять, что сейчас на экране."
+        ),
         "parameters": {
             "type": "object",
             "properties": {"question": {"type": "string", "description": "опциональный вопрос о содержимом экрана"}},
@@ -390,8 +446,15 @@ _HANDLERS = {
 }
 
 
-def execute_tool(name, arguments):
-    """Выполняет инструмент и возвращает строку-результат для API."""
+def execute_tool(name, arguments, vision=False):
+    """Выполняет инструмент и возвращает строку-результат для API.
+
+    vision=True — текущая модель умеет видеть изображения: инструмент
+    look_at_screen возвращает не OCR-текст, а сам скриншот (dict с __image__),
+    который llm_client приложит к запросу как image input.
+    """
+    if name == "look_at_screen" and vision:
+        return _look_at_screen_vision()
     handler = _HANDLERS.get(name)
     if handler is None:
         return "Неизвестный инструмент: %s" % name

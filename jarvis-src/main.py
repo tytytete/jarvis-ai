@@ -28,18 +28,28 @@ from utils.simple_math import evaluate_math  # noqa: E402
 
 log = get_logger("main")
 
+SCREEN_PROMPT = (
+    " Если нужно увидеть экран — вызывай инструмент look_at_screen: модель со зрением "
+    "получит картинку и разберёт её сама, модель без зрения получит распознанный OCR-текст. "
+    "Никогда не проси пользователя описывать экран словами или присылать скриншот."
+)
+
 SYSTEM_PROMPT = (
     "Ты — Джарвис, персональный ИИ-ассистент на компьютере пользователя. "
     "Отвечай по-русски и ОЧЕНЬ кратко: одно короткое предложение или несколько слов. "
     "Без вступлений, без списков и без лишних пояснений, если пользователь явно не просит подробности."
+    + SCREEN_PROMPT
 )
 
 SOLVE_PROMPT = (
     "Пользователь дал команду, которую не удалось выполнить автоматически. "
     "Выполни её сам с помощью доступных инструментов: например run_shell (команды терминала "
-    "macOS: find, open, mkdir, mv, rm, ls и т.д.), web_search, open_application и другие. "
+    "macOS: find, open, mkdir, ls и т.д.), web_search, open_application и другие. "
+    "Ты работаешь на macOS. Запрещено выполнять деструктивные или системные команды "
+    "(shutdown, reboot, kill, rm, sudo и тому подобное). "
     "Если получилось — кратко сообщи результат по-русски. "
     "Если ты НЕ можешь решить задачу — ответь ровно одним символом: 0"
+    + SCREEN_PROMPT
 )
 
 UNKNOWN_ANSWER = "Я не знаю, как это решить."
@@ -125,6 +135,9 @@ def dispatch(text, llm, router, system, settings, history=None, voice=True):
     elif intent == Router.INTENT_CLOSE_APP:
         detail = result.get("target", "")
         ok = system.close_application(detail)
+    elif intent == Router.INTENT_CLOSE_ALL:
+        ok = system.close_all_apps(keep=result.get("keep") or ())
+        detail = "все приложения"
     elif intent == Router.INTENT_OPEN_FILE:
         detail = result.get("target", "")
         ok = system.open_file(detail)
@@ -139,6 +152,8 @@ def dispatch(text, llm, router, system, settings, history=None, voice=True):
         ok = system.volume_up()
     elif intent == Router.INTENT_VOLUME_DOWN:
         ok = system.volume_down()
+    elif intent == Router.INTENT_VOLUME_MAX:
+        ok = system.volume_max()
     elif intent == Router.INTENT_MUTE:
         ok = system.mute()
     elif intent == Router.INTENT_UNMUTE:

@@ -7,5 +7,9 @@
   "tts_language": "ru",
   "stt_model_path": ".cache/vosk-model-small-ru-0.22",
   "language": "ru",
-  "log_level": "INFO"
+  "log_level": "INFO",
+  "vision_models": [
+    "am/free",
+    "ag/gemini-3.1-flash-lite-preview"
+  ]
 }

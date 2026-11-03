@@ -19,6 +19,7 @@ class Router:
     INTENT_DATE = "date"
     INTENT_VOLUME_UP = "volume_up"
     INTENT_VOLUME_DOWN = "volume_down"
+    INTENT_VOLUME_MAX = "volume_max"
     INTENT_MUTE = "mute"
     INTENT_UNMUTE = "unmute"
     INTENT_BRIGHTNESS_UP = "brightness_up"
@@ -33,6 +34,7 @@ class Router:
     INTENT_CLOSE_APP = "close_app"
     INTENT_WEB_SEARCH = "web_search"
     INTENT_TYPE_TEXT = "type_text"
+    INTENT_CLOSE_ALL = "close_all"
 
     OPEN_VERBS = [
         "открой", "открыть", "откройте", "открывай",
@@ -47,6 +49,22 @@ class Router:
         "quit", "close", "exit",
     ]
     TYPE_VERBS = ["напечатай", "введи", "набери", "type"]
+
+    # Частые «словарные» искажения STT / разговорные сокращения.
+    PHONETIC_ALIASES = {
+        "тг": "телеграм",
+        "телега": "телеграм",
+        "телеграмма": "телеграм",
+        "тилиграм": "телеграм",
+        "тилиграмм": "телеграм",
+        "ли грамм": "телеграм",
+        "лиграмм": "телеграм",
+        "лиграм": "телеграм",
+        "гугл": "Google Chrome",
+        "гугла": "Google Chrome",
+        "браузер": "Safari",
+        "браузера": "Safari",
+    }
 
     # Точные исправления опечаток в ведущем глаголе (фаззи не ловит длинные опечатки)
     TYPO_MAP = {
@@ -73,8 +91,10 @@ class Router:
     def _preprocess(self, text):
         t = (text or "").strip().lower()
         t = re.sub(r"[.,!?;:]+$", "", t)
+        # Убираем случайно дораспознанное wake-word в начале/конце фразы.
+        t = re.sub(r"\b(джарвис|жарвис|jarvis)\b", " ", t)
         t = re.sub(r"\s+", " ", t)
-        return t
+        return t.strip()
 
     def _canonical_verb(self, word, verbs):
         if word in verbs:
@@ -101,6 +121,12 @@ class Router:
     def _resolve_alias(self, name):
         """Точный alias → фаззи-подбор по биграммам (допуск опечаток)."""
         key = name.strip().lower()
+        # Разговорные/ошибочно распознанные сокращения нормализуем раньше фаззи.
+        expanded = self.PHONETIC_ALIASES.get(key, key)
+        if expanded in self.aliases:
+            return self.aliases[expanded]
+        if expanded != key and expanded in set(self.aliases.values()):
+            return expanded
         if key in self.aliases:
             return self.aliases[key]
 
@@ -132,8 +158,10 @@ class Router:
         if not low:
             return self._no()
 
-        # 1. Выход / помощь (точное совпадение)
-        if re.fullmatch(r"(выход|выйди|закройся|стоп|хватит|exit|quit|q)", low):
+        # 1. Выход / помощь (точное совпадение или короткая фраза выхода)
+        if re.fullmatch(r"(выход|выйди|закройся|стоп|хватит|отключись|выключись|отключайся|выключайся|отбой|уходи|вырубайся|вырубись|заверши работу|завершил работу|завершить работу|завершай работу|заканчивай работу|закончи работу|закончил работу|пока|до свидания|exit|quit|q)", low):
+            return self._ok(self.INTENT_EXIT)
+        if re.search(r"\b(выключись|отключись|выключайся|отключайся|вырубайся|закройся|стоп машина|стоп джарвис|хватит|завершил работу|заверши работу|закончил работу)\b", low) and not re.search(r"\b(звук|громкость|музыку|музыка|компьютер|мак|mac|ноутбук|экран)\b", low):
             return self._ok(self.INTENT_EXIT)
         if re.fullmatch(r"(помощь|help|что ты умеешь|команды|справка)", low):
             return self._ok(self.INTENT_HELP)
@@ -147,6 +175,8 @@ class Router:
         # 3. Звук
         if re.search(r"(громче|погромче|увеличь громкость|увеличь звук|прибавь звук|сделай громче|сделай погромче|громкость вверх|volume up|louder)", low):
             return self._ok(self.INTENT_VOLUME_UP)
+        if re.search(r"(звук на полную|на полную громкость|максимальная громкость|максимум громкости|на максимум|сделай на максимум|громкость на максимум|полная громкость)", low):
+            return self._ok(self.INTENT_VOLUME_MAX)
         if re.search(r"(тише|потише|убавь звук|уменьши громкость|уменьши звук|сделай тише|громкость вниз|volume down|quieter)", low):
             return self._ok(self.INTENT_VOLUME_DOWN)
         if re.search(r"(выключи звук|отключи звук|без звука|заглуши|mute|мут)", low):
@@ -185,6 +215,11 @@ class Router:
 
         # 9. Веб-поиск
         result = self._match_web_search(low)
+        if result:
+            return result
+
+        # 9a. Закрыть все приложения, чтобы им не занималась LLM с опасным shell.
+        result = self._match_close_all(low)
         if result:
             return result
 
@@ -265,6 +300,25 @@ class Router:
         if re.match(r"^(все|всё|всe|all|everything)\b", target) or re.search(r"\b(кроме|except)\b", target):
             return None
         return self._ok(self.INTENT_CLOSE_APP, target=self._resolve_alias(target))
+
+    def _match_close_all(self, low):
+        """«Закрой всё» (опционально «кроме X») — нативное закрытие GUI-приложений."""
+        m = re.fullmatch(r"(закрой|закрыть|сверни)\s+(все|всё|всe|all|everything)(?:\s+(?:кроме|except|остав)\s+(.+))?", low)
+        if m:
+            keep = []
+            if m.group(3):
+                parts = re.split(r"\s+(?:и|,)\s*|\s*,\s*", m.group(3).strip())
+                for part in parts:
+                    part = part.strip()
+                    if not part or part in ("тебя", "тебе", "себя", "джарвис", "жарвис", "jarvis"):
+                        continue
+                    keep.append(self._resolve_alias(part))
+            return self._ok(self.INTENT_CLOSE_ALL, keep=keep)
+        if re.fullmatch(r"закрой\s+(все|всё|всe|all|everything)", low):
+            return self._ok(self.INTENT_CLOSE_ALL)
+        if re.fullmatch(r"(закрой|закрыть|сверни)\s+(все|всё|всe)\s+(приложения|приложение|окна|программы|программ|windows|apps)", low):
+            return self._ok(self.INTENT_CLOSE_ALL)
+        return None
 
     def _match_type_text(self, low):
         m = re.match(r"^(\S+)\s+(.+)$", low)

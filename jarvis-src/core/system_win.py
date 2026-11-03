@@ -29,5 +29,11 @@ class WinSystem(BaseSystem):
     def volume_down(self, step=10):  # pragma: no cover
         self._unsupported()
 
+    def volume_max(self):  # pragma: no cover
+        self._unsupported()
+
+    def close_all_apps(self, keep=()):  # pragma: no cover
+        self._unsupported()
+
     def mute(self):  # pragma: no cover
         self._unsupported()
