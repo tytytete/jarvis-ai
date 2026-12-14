@@ -57,6 +57,11 @@ echo "Устанавливаю зависимости (requirements.txt) ..."
     exit 1
 }
 
+# Локальная озвучка необязательна, при сбое остаётся системный голос.
+./.venv/bin/python -m pip install --quiet 'piper-tts>=1.9,<2' &&
+    ./.venv/bin/python -m piper_tts.download_voices --download-dir .cache/piper ru_RU-dmitri-medium ru_RU-denis-medium ||
+    echo "Piper недоступен, останется системная озвучка."
+
 # --- 4. Модель Vosk для голосового ввода (опционально, не критично) --------------
 VOSK_DIR=".cache/vosk-model-small-ru-0.22"
 if [ ! -d "$VOSK_DIR" ]; then
@@ -73,7 +78,7 @@ fi
 
 echo
 echo "=== Установка завершена, запускаю Джарвис ==="
-nohup ./.venv/bin/python main.py --ui >> jarvis.log 2>&1 &
-disown
-sleep 2
-exit 0
+if [ -x ../Jarvis.app/Contents/MacOS/Jarvis ]; then
+    exec /usr/bin/open ../Jarvis.app
+fi
+exec ./.venv/bin/python main.py --ui

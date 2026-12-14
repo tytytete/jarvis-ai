@@ -6,6 +6,9 @@
 import json
 import os
 import queue
+import re
+
+from core.voice.tts import capture_session
 import time
 
 from utils.logger import get_logger
@@ -50,13 +53,9 @@ def get_model():
 
 def wake_position(text):
     """Индекс символа сразу после wake-word, или -1."""
-    low = (text or "").lower()
-    best = -1
-    for w in WAKE_WORDS:
-        pos = low.find(w)
-        if pos != -1 and (best == -1 or pos < best):
-            best = pos + len(w)
-    return best
+    match = re.match(r"^\s*(?:" + "|".join(WAKE_WORDS) + r")\b[\s,.:!?-]*",
+                     text or "", re.IGNORECASE)
+    return match.end() if match else -1
 
 
 def has_wake_word(text):
@@ -71,7 +70,7 @@ def command_after_wake(text):
 
 
 class VoiceListener:
-    def __init__(self, sample_rate=16000, block_size=4000):
+    def __init__(self, sample_rate=16000, block_size=2000):
         self.sample_rate = sample_rate
         self.block_size = block_size
         self.model = get_model()
@@ -95,6 +94,10 @@ class VoiceListener:
 
         stop_event: threading.Event для вежливой остановки прослушивания извне.
         """
+        session = capture_session()
+        if session is None:
+            time.sleep(0.1)
+            return None
         rec = self._recognizer()
         q = queue.Queue()
 
@@ -105,7 +108,7 @@ class VoiceListener:
         try:
             with self._new_stream(callback):
                 while True:
-                    if stop_event is not None and stop_event.is_set():
+                    if session.is_set() or (stop_event is not None and stop_event.is_set()):
                         return None
                     try:
                         data = q.get(timeout=0.2)
@@ -125,10 +128,11 @@ class VoiceListener:
                     ).strip()
 
                     # ждём финального высказывания с wake-word, чтобы взять полный хвост
-                    if accepted and has_wake_word(text):
+                    if accepted and has_wake_word(text) and not session.is_set():
                         return command_after_wake(text) or ""
         except Exception as exc:
             log.warning("listen_for_wake: %s", exc)
+            time.sleep(1)
             return None
 
     def listen_for_command(self, initial="", timeout=8.0, silence=1.5, stop_event=None):
@@ -136,6 +140,10 @@ class VoiceListener:
 
         stop_event: threading.Event для вежливой остановки прослушивания извне.
         """
+        session = capture_session()
+        if session is None:
+            time.sleep(0.1)
+            return None
         rec = self._recognizer()
         q = queue.Queue()
 
@@ -148,7 +156,7 @@ class VoiceListener:
         try:
             with self._new_stream(callback):
                 while True:
-                    if stop_event is not None and stop_event.is_set():
+                    if session.is_set() or (stop_event is not None and stop_event.is_set()):
                         return None
                     try:
                         data = q.get(timeout=0.2)
@@ -173,9 +181,15 @@ class VoiceListener:
                     if text:
                         if accepted:
                             command = (command + " " + text).strip()
+                            break  # Vosk уже подтвердил конец фразы
                         last_speech = now
         except Exception as exc:
             log.warning("listen_for_command: %s", exc)
+            return None
+        if session.is_set():
+            return None
+        if has_wake_word(command):
+            return command_after_wake(command) or None
         return command.strip() or None
 
     def listen_once(self):

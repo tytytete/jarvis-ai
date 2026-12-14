@@ -3,7 +3,7 @@
 #
 # Бандл содержит компилированный лаунчер (scripts/launcher.c), который:
 #  - находит корень проекта по собственному расположению (realpath);
-#  - при готовом .venv запускает сервер напрямую (приложение = сервер);
+#  - при готовом .venv запускает сервер напрямую (приложение остаётся родителем сервера);
 #  - при первом запуске открывает bootstrap в Terminal (установка зависимостей).
 #
 # Повторно запускай после переноса папки проекта или обновления launcher.c.
@@ -12,7 +12,7 @@ cd "$(dirname "$0")/../.."          # корень проекта
 PROJECT_DIR="$(pwd)"
 APP="Jarvis.app"
 
-rm -rf "$APP"
+
 mkdir -p "$APP/Contents/MacOS"
 
 cat > "$APP/Contents/Info.plist" <<'EOF'
@@ -26,6 +26,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
     <string>Джарвис</string>
     <key>CFBundleIdentifier</key>
     <string>local.jarvis.ai</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Джарвис использует микрофон для голосовых команд.</string>
     <key>CFBundleVersion</key>
     <string>1.0</string>
     <key>CFBundleExecutable</key>
@@ -37,15 +39,17 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 EOF
 
 # Универсальный бинарник (arm64 + x86_64); если кросс-компиляция недоступна — только хост
-if clang -arch arm64 -arch x86_64 -O2 -o "$APP/Contents/MacOS/Jarvis" jarvis-src/scripts/launcher.c 2>/dev/null; then
+if clang -arch arm64 -arch x86_64 -framework CoreGraphics -O2 -o "$APP/Contents/MacOS/Jarvis" jarvis-src/scripts/launcher.c 2>/dev/null; then
     echo "Собран universal-бинарник (arm64 + x86_64)"
 else
-    clang -O2 -o "$APP/Contents/MacOS/Jarvis" jarvis-src/scripts/launcher.c
+    clang -framework CoreGraphics -O2 -o "$APP/Contents/MacOS/Jarvis" jarvis-src/scripts/launcher.c
     echo "Собран бинарник под архитектуру этой машины"
 fi
 
 # Ad-hoc подпись: без неё TCC не даёт доступ к ~/Documents/Desktop/Downloads
 codesign --force -s - --identifier local.jarvis.ai "$APP"
+
+if [ "${1:-}" = "--local" ]; then exit 0; fi
 
 # LaunchServices должен узнать о бандле
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister

@@ -86,9 +86,46 @@ class LLMClient:
         model = model or self._current_model()
         return model in self.vision_models
 
-    def _post(self, payload):
+    @staticmethod
+    def _read_stream(response, on_delta):
+        # Финальный объект сохраняет вызовы инструментов и их аргументы.
+        parts = []
+        calls = []
+        for line in response:
+            if not line.startswith(b"data:"):
+                continue
+            raw = line[5:].strip()
+            if raw == b"[DONE]":
+                break
+            if not raw:
+                continue
+            event = json.loads(raw)
+            kind = event.get("type")
+            if kind == "response.output_text.delta":
+                part = event.get("delta", "")
+                parts.append(part)
+                if not calls:
+                    on_delta(part)
+            elif kind == "response.output_item.done":
+                item = event.get("item") or {}
+                if item.get("type") == "function_call":
+                    calls.append(item)
+            elif kind == "response.completed":
+                result = event.get("response") or {}
+                if result.get("output"):
+                    return result
+                break
+            elif kind in ("error", "response.failed", "response.incomplete"):
+                raise ValueError("Модель не завершила ответ")
+        else:
+            raise ValueError("Соединение прервано во время ответа")
+        return {"output": calls, "text": "".join(parts)}
+
+    def _post(self, payload, on_delta=None):
         """Один запрос к API. Никаких ретраев — переключение модели в ask()."""
         url = self.base_url + "/responses"
+        if on_delta:
+            payload = dict(payload, stream=True)
         data = json.dumps(payload).encode("utf-8")
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -103,8 +140,13 @@ class LLMClient:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 self._last_status = resp.status
                 self._last_error = None
+                if on_delta and "text/event-stream" in resp.headers.get("Content-Type", ""):
+                    return self._read_stream(resp, on_delta)
                 return json.loads(resp.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as e:
+            if on_delta and e.code in (400, 422) and b"stream" in e.read(4096).lower():
+                payload.pop("stream", None)
+                return self._post(payload)
             self._last_status = e.code
             self._last_error = self._friendly_error(e.code)
         except urllib.error.URLError as e:
@@ -175,15 +217,23 @@ class LLMClient:
     # --- основной метод --------------------------------------------------------
 
     def ask(self, question, system_prompt=None, history=None, tools=None,
-            tool_executor=None, max_tool_rounds=5):
+            tool_executor=None, max_tool_rounds=5, on_delta=None):
         """Возвращает dict: {ok, answer, error, attempts, status}."""
         if not self.api_key:
             return self._result(False, "", "API-ключ не задан (ANYMODEL_API_KEY в .env).", 0, None)
 
-        if history:
-            messages = list(history) + [{"role": "user", "content": question}]
-        else:
-            messages = [{"role": "user", "content": question}]
+        content = question
+        # Только прямые просьбы посмотреть экран, без совпадений внутри других фраз.
+        if (tool_executor and tools and self.is_vision_model() and
+                any(t.get("name") == "look_at_screen" for t in tools) and
+                re.fullmatch(r"(?:что (?:ты )?(?:видишь |сейчас )?на (?:моём |моем )?экране|"
+                             r"посмотри на (?:мой )?экран)[?.!]*", question.strip(), re.I)):
+            shot = tool_executor("look_at_screen", {"question": question}, vision=True)
+            if isinstance(shot, dict) and shot.get("__image__"):
+                content = [{"type": "input_text", "text": question},
+                           {"type": "input_image", "image_url": shot["__image__"]}]
+                tools = None
+        messages = list(history or []) + [{"role": "user", "content": content}]
 
         total_attempts = 0
 
@@ -195,7 +245,7 @@ class LLMClient:
             if tools:
                 payload["tools"] = tools
 
-            data = self._post(payload)
+            data = self._post(payload, on_delta) if on_delta else self._post(payload)
             total_attempts += 1
 
             if data is None:
@@ -293,7 +343,9 @@ class LLMClient:
 
     @staticmethod
     def _friendly_error(code):
-        if code in (401, 403):
+        if code == 403:
+            return "Сервис запретил доступ. Проверь права на модель (403)."
+        if code == 401:
             return "Неверный API-ключ."
         if code == 429:
             return "Слишком много запросов (429)."
@@ -302,7 +354,9 @@ class LLMClient:
         return f"Ошибка HTTP {code}."
 
     def _fallback_message(self):
-        return "Джарвис: сервис временно не отвечает. Повтори позже."
+        if self._last_status in (401, 403, 429):
+            return self._friendly_error(self._last_status)
+        return "Сервис временно не отвечает. Повтори позже."
 
     @staticmethod
     def _result(ok, answer, error, attempts, status):

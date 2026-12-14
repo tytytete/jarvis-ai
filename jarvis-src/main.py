@@ -7,6 +7,7 @@
   python main.py "открой терминал"        одна локальная команда
   python main.py --daemon queue.txt       фоновый режим (читает очередь из файла)
 """
+import re
 import argparse
 import datetime
 import os
@@ -23,6 +24,7 @@ from core.llm_client import LLMClient  # noqa: E402
 from core.router import Router  # noqa: E402
 from core.system_mac import MacSystem  # noqa: E402
 from core.voice.tts import preload, speak  # noqa: E402
+from core.screen_access import ScreenError
 from core.tools import TOOL_SPECS, execute_tool  # noqa: E402
 from utils.simple_math import evaluate_math  # noqa: E402
 
@@ -36,8 +38,12 @@ SCREEN_PROMPT = (
 
 SYSTEM_PROMPT = (
     "Ты — Джарвис, персональный ИИ-ассистент на компьютере пользователя. "
-    "Отвечай по-русски и ОЧЕНЬ кратко: одно короткое предложение или несколько слов. "
-    "Без вступлений, без списков и без лишних пояснений, если пользователь явно не просит подробности."
+    "Говори по-русски, на ты, естественно и тепло. Подстраивайся под тон собеседника. "
+    "Сначала отвечай по существу. На простой вопрос хватит пары фраз. "
+    "Когда человек хочет разобраться, объясни почему, приведи пример или разложи решение по шагам. "
+    "Не ограничивай длину в ущерб смыслу. Лёгкая ирония уместна, если подходит ситуации. "
+    "Не начинай каждый ответ с похвалы, не повторяй вопрос и не выдумывай воспоминания. "
+    "Учитывай недавний разговор. Не вызывай инструменты, если ответ уже известен."
     + SCREEN_PROMPT
 )
 
@@ -68,37 +74,72 @@ HELP_TEXT = (
 )
 
 
-def _slow_path(text, llm, history, system_prompt=SYSTEM_PROMPT):
+def _slow_path(text, llm, history, system_prompt=SYSTEM_PROMPT, voice=False, settings=None):
     """Отправляет текст в LLM (с инструментами), обновляет историю, возвращает ответ."""
+    prefix = ""
+    buffer = ""
+
+    def first_sentence(delta):
+        nonlocal prefix, buffer
+        if prefix or len(buffer) > 240:
+            return
+        buffer += delta
+        match = re.match(r"^\s*([^\n`]{8,200}?[.!?…])\s+\S", buffer)
+        if match and re.search("[а-яё]", match[1], re.I):
+            prefix = match[1].strip()
+            _tts(prefix, voice, settings)
+
+    stream = voice and settings and settings.get("tts_enabled") and system_prompt == SYSTEM_PROMPT
     res = llm.ask(
         text,
         system_prompt=system_prompt,
         history=history,
         tools=TOOL_SPECS,
         tool_executor=execute_tool,
+        on_delta=first_sentence if stream else None,
     )
     answer = res["answer"] or res["error"] or "Нет ответа."
-    if res["ok"]:
+    if stream:
+        remaining = answer.removeprefix(prefix).strip()
+        if remaining:
+            _tts(remaining, voice, settings)
+    if res["ok"] and history is not None:
         history.append({"role": "user", "content": text})
         history.append({"role": "assistant", "content": answer})
-        del history[:-2]  # храним контекст 2 предыдущих сообщений (вопрос+ответ)
+        del history[:-8]  # четыре последних обмена только в текущем сеансе
     return answer
 
 
 def _tts(text, voice, settings):
     if text is not None and voice and settings.get("tts_enabled"):
-        speak(text)
+        # Код и длинные ссылки остаются в чате.
+        spoken = re.sub(r"```[\s\S]*?```", "Код оставил в чате.", text)
+        spoken = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", spoken)
+        spoken = re.sub(r"https?://\S+", "ссылка в чате", spoken)
+        spoken = re.sub(r"(?m)^\s*#{1,6}\s+|\*\*|`", "", spoken)
+        speak(spoken)
 
 
 def dispatch(text, llm, router, system, settings, history=None, voice=True):
+    try:
+        return _dispatch(text, llm, router, system, settings, history, voice)
+    except ScreenError as exc:
+        _tts(str(exc), voice, settings)
+        return str(exc)
+
+
+def _dispatch(text, llm, router, system, settings, history=None, voice=True):
     """Fast-Path → локально, иначе Slow-Path → LLM. Возвращает текст ответа."""
+    greeting = text.lower().strip(" .!?,")
+    if greeting in ("привет", "здравствуй", "ты тут", "ты здесь", "ты на связи"):
+        answer = "Привет! Что у нас на сегодня?" if greeting in ("привет", "здравствуй") else "Да, я здесь. Слушаю тебя."
+        _tts(answer, voice, settings)
+        return answer
     result = router.route(text)
 
     if not result["matched"]:
         log.info("slow-path: %s", text)
-        answer = _slow_path(text, llm, history)
-        _tts(answer, voice, settings)
-        return answer
+        return _slow_path(text, llm, history, voice=voice, settings=settings)
 
     intent = result["intent"]
     if intent == Router.INTENT_EXIT:
@@ -179,7 +220,16 @@ def dispatch(text, llm, router, system, settings, history=None, voice=True):
         detail = result.get("text", "")
 
     if ok:
-        answer = "Готово: %s." % detail if detail else "Готово."
+        answer = {
+            Router.INTENT_OPEN_APP: f"Открыл {detail}.",
+            Router.INTENT_CLOSE_APP: f"Закрыл {detail}.",
+            Router.INTENT_WEB_SEARCH: "Открыл результаты поиска.",
+            Router.INTENT_OPEN_URL: "Открыл страницу.",
+            Router.INTENT_OPEN_FILE: "Открыл файл.",
+            Router.INTENT_TYPE_TEXT: "Текст введён.",
+            Router.INTENT_VOLUME_UP: "Сделал погромче.",
+            Router.INTENT_VOLUME_DOWN: "Сделал потише.",
+        }.get(intent, "Готово.")
         _tts(answer, voice, settings)
         return answer
 

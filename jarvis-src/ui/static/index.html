@@ -196,6 +196,12 @@
   </div>
 
   <div class="group">
+    <h3>Экран</h3>
+    <button type="button" id="screenAccess">Проверить доступ к экрану</button>
+    <button type="button" id="screenReset" style="display:none">Восстановить доступ</button>
+    <div class="hint" role="status" id="screenStatus">Проверка не делает снимок.</div>
+  </div>
+  <div class="group">
     <h3>Голос (TTS)</h3>
     <div class="field">
       <label>Режим прослушки (wake-word «Джарвис»)</label>
@@ -207,8 +213,17 @@
       <select id="cfgTtsEnabled"><option value="true">да</option><option value="false">нет</option></select>
     </div>
     <div class="field">
-      <label>Движок (say / edge / xtts)</label>
-      <select id="cfgTtsEngine"><option>say</option><option>edge</option><option>xtts</option></select>
+      <label>Голос</label>
+      <select id="cfgTtsEngine">
+        <option value="dmitri">Дмитрий · Piper, офлайн</option>
+        <option value="denis">Денис · Piper, офлайн</option>
+        <option value="say">Системный голос macOS</option>
+        <option value="edge">Edge · онлайн</option><option value="xtts">XTTS</option>
+      </select>
+    </div>
+    <div class="field">
+      <label>Скорость Piper (×)</label>
+      <input id="cfgPiperSpeed" type="number" min="0.8" max="1.5" step="0.01">
     </div>
     <div class="field">
       <label>Голос Edge (tts_edge_voice)</label>
@@ -324,7 +339,7 @@ async function pollEvents() {
     const j = await r.json();
     (j.events || []).forEach(e => { renderEvent(e); lastEventId = Math.max(lastEventId, e.id); });
   } catch (err) {}
-  setTimeout(pollEvents, 700);
+  setTimeout(pollEvents, document.hidden ? 1200 : 200);
 }
 pollEvents();
 
@@ -507,6 +522,29 @@ document.getElementById('shutdown').onclick = async () => {
   document.body.innerHTML = '<div style="display:flex;height:100vh;align-items:center;justify-content:center;color:#7d8db0;">Джарвис выключен. Вкладку можно закрыть.</div>';
 };
 
+const screenReset = document.getElementById('screenReset');
+const screenCheck = document.getElementById('screenAccess');
+screenReset.onclick = () => checkScreen(true);
+screenCheck.onclick = () => checkScreen(false);
+async function checkScreen(reset) {
+  if (reset && !confirm('Сбросить разрешение на запись экрана только для Jarvis и запросить его заново?')) return;
+  const status = document.getElementById('screenStatus');
+  screenReset.disabled = screenCheck.disabled = true;
+  status.textContent = 'Проверяю разрешение macOS…';
+  try {
+    const response = await fetch('/api/screen-access', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({reset})
+    });
+    const result = await response.json();
+    status.textContent = result.message;
+    screenReset.style.display = result.allowed === false ? 'inline-block' : 'none';
+  } catch {
+    status.textContent = 'Перезапусти Джарвиса и повтори проверку.';
+  } finally {
+    screenReset.disabled = screenCheck.disabled = false;
+  }
+}
+
 async function loadConfig() {
   const r = await fetch('/api/config');
   const j = await r.json();
@@ -516,7 +554,9 @@ async function loadConfig() {
   document.getElementById('cfgVision').value = (j.settings.vision_models || []).join(', ');
   document.getElementById('cfgTtsEnabled').value = String(j.settings.tts_enabled !== false);
   document.getElementById('cfgListening').value = String(j.settings.listening_enabled === true);
-  document.getElementById('cfgTtsEngine').value = j.settings.tts_engine || 'say';
+  document.getElementById('cfgTtsEngine').value = j.settings.tts_engine === 'piper'
+    ? j.settings.tts_piper_voice || 'dmitri' : j.settings.tts_engine || 'say';
+  document.getElementById('cfgPiperSpeed').value = j.settings.tts_piper_speed || 1.12;
   document.getElementById('cfgTtsEdgeVoice').value = j.settings.tts_edge_voice || '';
   document.getElementById('cfgXttsSpeed').value = j.settings.tts_xtts_speed || 1.0;
   document.getElementById('cfgSayRate').value = j.settings.tts_say_rate || 0;
@@ -526,6 +566,8 @@ async function loadConfig() {
 }
 
 document.getElementById('saveCfg').onclick = async () => {
+  const engine = document.getElementById('cfgTtsEngine').value;
+  const piper = ['dmitri', 'denis'].includes(engine);
   const models = [...modelList.children].map(r => r.querySelector('input').value.trim()).filter(Boolean);
   if (!models.length) { document.getElementById('saveMsg').textContent = 'Нужна хотя бы одна модель.'; return; }
   const body = {
@@ -538,7 +580,10 @@ document.getElementById('saveCfg').onclick = async () => {
     },
     settings: {
       tts_enabled: document.getElementById('cfgTtsEnabled').value === 'true',
-      tts_engine: document.getElementById('cfgTtsEngine').value,
+      listening_enabled: document.getElementById('cfgListening').value === 'true',
+      tts_engine: piper ? 'piper' : engine,
+      ...(piper ? {tts_piper_voice: engine} : {}),
+      tts_piper_speed: Math.min(1.5, Math.max(0.8, Number(document.getElementById('cfgPiperSpeed').value) || 1.12)),
       tts_edge_voice: document.getElementById('cfgTtsEdgeVoice').value.trim(),
       tts_xtts_speed: parseFloat(document.getElementById('cfgXttsSpeed').value) || 1.0,
       tts_say_rate: parseInt(document.getElementById('cfgSayRate').value, 10) || 0,

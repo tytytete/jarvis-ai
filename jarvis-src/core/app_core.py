@@ -19,7 +19,7 @@ from core.config import (
 from core.llm_client import LLMClient
 from core.router import Router
 from core.system_mac import MacSystem
-from core.voice.tts import preload as tts_preload
+from core.voice.tts import is_speaking, preload as tts_preload
 
 # Ключи .env, доступные для чтения/записи через UI
 EDITABLE_ENV_KEYS = (
@@ -102,7 +102,7 @@ class JarvisCore:
 
     def get_state(self):
         with self._state_lock:
-            return self.state
+            return "speaking" if is_speaking() else self.state
 
     # --- режим прослушки (wake-word «Джарвис») --------------------------------
 
@@ -116,7 +116,7 @@ class JarvisCore:
         except OSError:
             pass
 
-    def _voice_loop(self):
+    def _voice_loop(self, stop):
         """Фоновый цикл: ждём wake-word, затем команду, выполняем её."""
         from core.voice.stt import VoiceListener
         try:
@@ -124,30 +124,31 @@ class JarvisCore:
         except Exception as exc:
             from utils.logger import get_logger
             get_logger("app_core").warning("VoiceListener недоступен: %s", exc)
-            self.listening_enabled = False
+            if not stop.is_set():
+                self.listening_enabled = False
             return
 
         from utils.logger import get_logger
         log = get_logger("app_core")
 
-        while not self._listener_stop.is_set():
+        while not stop.is_set():
             try:
-                tail = listener.listen_for_wake(stop_event=self._listener_stop)
+                tail = listener.listen_for_wake(stop_event=stop)
             except Exception as exc:
                 log.warning("listen_for_wake: %s", exc)
                 time.sleep(1.0)
                 continue
-            if self._listener_stop.is_set() or tail is None:
+            if stop.is_set() or tail is None:
                 continue
 
             self._ack()
             try:
-                command = tail or listener.listen_for_command(stop_event=self._listener_stop)
+                command = tail or listener.listen_for_command(stop_event=stop)
             except Exception as exc:
                 log.warning("listen_for_command: %s", exc)
                 command = None
 
-            if self._listener_stop.is_set():
+            if stop.is_set():
                 continue
             if not command:
                 continue
@@ -160,7 +161,11 @@ class JarvisCore:
                 if self.voice:
                     speak("До связи!")
                 break
-            self.dispatch(command, source="voice")
+            try:
+                self.dispatch(command, source="voice")
+            except Exception:
+                log.exception("Ошибка обработки голосовой команды")
+                self.log_event("assistant", "Не удалось выполнить команду.", source="voice")
 
     def _disable_listening(self):
         self.listening_enabled = False
@@ -172,9 +177,9 @@ class JarvisCore:
         """Запускает фоновую прослушку wake-word (идемпотентно)."""
         if self._listener_thread is not None and self._listener_thread.is_alive():
             return
-        self._listener_stop.clear()
+        self._listener_stop = threading.Event()
         self._listener_thread = threading.Thread(
-            target=self._voice_loop, name="jarvis-listener", daemon=True,
+            target=self._voice_loop, args=(self._listener_stop,), name="jarvis-listener", daemon=True,
         )
         self._listener_thread.start()
 
@@ -215,7 +220,7 @@ class JarvisCore:
                 self.settings, history=self.history, voice=self.voice,
             )
         finally:
-            self.set_state("speaking" if self.voice else "idle")
+            self.set_state("idle")
         if answer is None:
             answer = "До связи!"
         with self._turn_lock:
@@ -227,7 +232,6 @@ class JarvisCore:
                     e["images"] = shots
                     break
         self.log_event("assistant", answer, source=source)
-        threading.Timer(2.0, lambda: self.set_state("idle")).start()
         return answer
 
     # --- настройки --------------------------------------------------------------

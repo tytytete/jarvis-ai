@@ -1,12 +1,15 @@
 """Text-to-Speech.
 
 Движки (выбираются через settings.json → tts_engine):
+  - piper — локальные русские голоса;
   - edge  — Microsoft Edge TTS (быстрый нейросетевой голос, ~0.5 с, нужен интернет);
   - say   — системный macOS `say` (мгновенно, офлайн);
   - xtts  — XTTS v2 с клонированием из voice.mp3 (медленно на CPU, ~5-10 с).
 
 По умолчанию `auto` = edge → фолбэк на say. Озвучка идёт в фоновом потоке.
 """
+import wave
+from functools import lru_cache
 import os
 import queue
 import re
@@ -72,8 +75,7 @@ def _say(text, rate=0):
         if rate > 0:
             cmd += ["-r", str(rate)]
         cmd.append(text)
-        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return True
+        return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
     except OSError:
         return False
 
@@ -189,11 +191,11 @@ def _play(path):
     if shutil.which("afplay") is None:
         return False
     try:
-        subprocess.run(
+        result = subprocess.run(
             ["afplay", path],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600,
         )
-        return True
+        return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -230,87 +232,117 @@ def _edge_speak(text, settings):
     state = {"failed_at": None}
 
     def producer():
-        for idx, chunk in enumerate(chunks):
-            path = _synth_to_temp(chunk, settings)
-            if path is None:
-                state["failed_at"] = idx
-                files.put(None)
-                return
-            files.put((idx, path))
-        files.put(None)
+        try:
+            for idx, chunk in enumerate(chunks):
+                path = _synth_to_temp(chunk, settings)
+                if path is None:
+                    state["failed_at"] = idx
+                    return
+                files.put((idx, path))
+        except Exception:
+            log.exception("Ошибка синтеза речи")
+            state["failed_at"] = idx
+        finally:
+            files.put(None)
 
     threading.Thread(target=producer, daemon=True).start()
 
+    playback_failed = None
     played_any = False
     while True:
         item = files.get()
         if item is None:
             break
-        _, path = item
-        played_any = True
+        index, path = item
         try:
-            _play(path)
+            if playback_failed is None:
+                if _play(path):
+                    played_any = True
+                else:
+                    playback_failed = index
         finally:
             try:
                 os.remove(path)
             except OSError:
                 pass
 
-    failed_at = state["failed_at"]
+    failed_at = playback_failed if playback_failed is not None else state["failed_at"]
     if failed_at is not None:
         return played_any, " ".join(chunks[failed_at:])
     return played_any, ""
 
 
-def _xtts_speak(text, settings, eng):
-    """Конвейер для XTTS: играем фразу, пока синтезируется следующая.
+@lru_cache(maxsize=2)
+def _piper_voice(name):
+    from piper_tts import PiperVoice
+    return PiperVoice.load(os.path.join(_CACHE_DIR, "piper", f"ru_RU-{name}-medium.onnx"))
 
-    Возвращает (played_any, rest_text) — остаток на фолбэк say.
-    """
+
+def _piper_wav(text, path, settings):
+    try:
+        from piper_tts import SynthesisConfig
+        name = settings.get("tts_piper_voice", "dmitri")
+        if name not in ("denis", "dmitri"):
+            name = "dmitri"
+        speed = min(1.5, max(0.8, float(settings.get("tts_piper_speed", 1.12))))
+        with _engine_lock, wave.open(path, "wb") as output:
+            _piper_voice(name).synthesize_wav(text, output, SynthesisConfig(length_scale=1 / speed))
+        return os.path.getsize(path) > 44
+    except Exception:
+        log.exception("Piper недоступен")
+        return False
+
+
+def _local_speak(text, synthesize):
+    """Пока звучит одна фраза, готовим следующую."""
     chunks = _split_sentences(text, max_len=120)
     if not chunks:
         return False, ""
-
-    ref = settings.get("tts_reference_voice") or DEFAULT_VOICE
-    language = settings.get("tts_language") or "ru"
-    speed = settings.get("tts_xtts_speed") or 1.0
 
     files = queue.Queue(maxsize=2)
     state = {"failed_at": None}
 
     def producer():
-        for idx, chunk in enumerate(chunks):
-            fd, path = tempfile.mkstemp(suffix=".wav")
-            os.close(fd)
-            if not eng.synthesize(chunk, path, ref, language, speed=speed):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-                state["failed_at"] = idx
-                files.put(None)
-                return
-            files.put((idx, path))
-        files.put(None)
+        try:
+            for idx, chunk in enumerate(chunks):
+                fd, path = tempfile.mkstemp(suffix=".wav")
+                os.close(fd)
+                if not synthesize(chunk, path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                    state["failed_at"] = idx
+                    return
+                files.put((idx, path))
+        except Exception:
+            log.exception("Ошибка синтеза речи")
+            state["failed_at"] = idx
+        finally:
+            files.put(None)
 
     threading.Thread(target=producer, daemon=True).start()
 
+    playback_failed = None
     played_any = False
     while True:
         item = files.get()
         if item is None:
             break
-        _, path = item
-        played_any = True
+        index, path = item
         try:
-            _play(path)
+            if playback_failed is None:
+                if _play(path):
+                    played_any = True
+                else:
+                    playback_failed = index
         finally:
             try:
                 os.remove(path)
             except OSError:
                 pass
 
-    failed_at = state["failed_at"]
+    failed_at = playback_failed if playback_failed is not None else state["failed_at"]
     if failed_at is not None:
         return played_any, " ".join(chunks[failed_at:])
     return played_any, ""
@@ -320,6 +352,12 @@ def _speak_worker(text):
     settings = _load_settings()
     engine = (settings.get("tts_engine") or "say").lower()
     say_rate = settings.get("tts_say_rate") or 0
+
+    if engine == "piper":
+        _, rest = _local_speak(text, lambda chunk, path: _piper_wav(chunk, path, settings))
+        if rest:
+            _say(rest, say_rate)
+        return
 
     # 1) edge — нейросетевой голос (opt-in), иначе фолбэк на say.
     #    Если недавно был сбой — сразу say, без ожидания таймаутов edge.
@@ -340,7 +378,9 @@ def _speak_worker(text):
     if engine == "xtts":
         eng = _get_engine()
         if eng is not None:
-            played, rest = _xtts_speak(text, settings, eng)
+            played, rest = _local_speak(text, lambda chunk, path: eng.synthesize(
+                chunk, path, settings.get("tts_reference_voice") or DEFAULT_VOICE,
+                settings.get("tts_language") or "ru", speed=settings.get("tts_xtts_speed") or 1.0))
             if played and not rest:
                 return
             if rest:
@@ -356,12 +396,57 @@ def _speak_worker(text):
     _say(text, say_rate)
 
 
+# Каждое воспроизведение отменяет уже открытые сеансы распознавания.
+_audio_lock = threading.Lock()
+_playback_lock = threading.Lock()
+_pending = 0
+_interrupted = threading.Event()
+
+
+def is_speaking():
+    with _audio_lock:
+        return _pending > 0
+
+
+def capture_session():
+    with _audio_lock:
+        return None if _pending else _interrupted
+
+
+def _finish_playback():
+    global _pending, _interrupted
+    with _audio_lock:
+        _pending -= 1
+        if not _pending:
+            _interrupted = threading.Event()
+
+
+def _play_response(text):
+    try:
+        with _playback_lock:
+            _speak_worker(text)
+            with _audio_lock:
+                last = _pending == 1
+            if last:
+                time.sleep(0.5)  # защита от эха только после последней фразы
+    finally:
+        _finish_playback()
+
+
 def speak(text, block=False):
     """Озвучивает текст выбранным движком (не блокирует главный поток)."""
     if not text:
         return False
-    thread = threading.Thread(target=_speak_worker, args=(text,), daemon=True)
-    thread.start()
+    global _pending
+    thread = threading.Thread(target=_play_response, args=(text,), daemon=True)
+    with _audio_lock:
+        _pending += 1
+        _interrupted.set()
+    try:
+        thread.start()
+    except Exception:
+        _finish_playback()
+        raise
     if block:
         thread.join()
     return True
@@ -370,6 +455,12 @@ def speak(text, block=False):
 def preload():
     """Предзагрузка для медленного XTTS + прогрев первого синтеза."""
     settings = _load_settings()
+    if settings.get("tts_engine") == "piper":
+        def warm_piper():
+            with tempfile.NamedTemporaryFile(suffix=".wav") as tmp:
+                _piper_wav("Привет.", tmp.name, settings)
+        threading.Thread(target=warm_piper, daemon=True).start()
+        return True
     if (settings.get("tts_engine") or "say").lower() == "xtts":
         def warm():
             eng = _get_engine()

@@ -196,8 +196,9 @@ class MacSystem(BaseSystem):
         path = os.path.expanduser(
             "~/Desktop/screenshot_%s.png" % datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         )
-        ok, _, _ = self._run(["screencapture", "-x", path])
-        return path if ok else None
+        from .screen_access import capture
+        capture(path)
+        return path
 
     def lock_screen(self):
         return self._osascript(

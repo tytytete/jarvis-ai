@@ -109,7 +109,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         data = self._read_body()
-        if self.path == "/api/command":
+        if self.path == "/api/screen-access":
+            from core.screen_access import ensure_access, reset_access, ScreenError
+            reset = isinstance(data, dict) and data.get("reset") is True
+            if reset and self.headers.get("Origin") != f"http://{HOST}:{PORT}":
+                self._json({"message": "Открой настройки в окне Jarvis."}, 403)
+                return
+            try:
+                if reset:
+                    reset_access()
+                else:
+                    ensure_access(manual=True)
+                self._json({"allowed": True, "message": "Доступ к экрану разрешён."})
+            except ScreenError as exc:
+                self._json({"allowed": False, "message": str(exc)})
+        elif self.path == "/api/command":
             text = (data.get("text") or "").strip()
             if not text:
                 self._json({"error": "пустой текст"}, 400)

@@ -15,6 +15,7 @@ import time
 import urllib.parse
 import urllib.request
 
+from core.screen_access import capture, ScreenError
 from utils.logger import get_logger
 from utils.simple_math import evaluate_math
 
@@ -252,13 +253,14 @@ def _get_ocr():
 def _screenshot():
     fd, path = tempfile.mkstemp(suffix=".png")
     os.close(fd)
-    ok = subprocess.run(["screencapture", "-x", path], capture_output=True).returncode == 0
-    if not ok:
+    try:
+        capture(path)
+    except Exception:
         try:
             os.remove(path)
         except OSError:
             pass
-        return None
+        raise
     return path
 
 
@@ -280,9 +282,6 @@ def _ocr_text(path):
 def _look_at_screen(question=""):
     """Скриншот по запросу → локальный OCR текста (без API, без токенов)."""
     path = _screenshot()
-    if path is None:
-        return ("Не удалось сделать скриншот. Дай терминалу право «Запись экрана»: "
-                "Системные настройки → Конфиденциальность и безопасность → Запись экрана.")
     try:
         try:
             with open(path, "rb") as f:
@@ -303,9 +302,6 @@ def _look_at_screen(question=""):
 def _look_at_screen_vision():
     """Скриншот как изображение — для моделей со зрением (без OCR)."""
     path = _screenshot()
-    if path is None:
-        return ("Не удалось сделать скриншот. Дай приложению право «Запись экрана»: "
-                "Системные настройки → Конфиденциальность и безопасность → Запись экрана.")
     try:
         with open(path, "rb") as f:
             encoded = base64.b64encode(f.read()).decode("ascii")
@@ -485,6 +481,8 @@ def execute_tool(name, arguments, vision=False):
     args = arguments if isinstance(arguments, dict) else {}
     try:
         return str(handler(**args))
+    except ScreenError:
+        raise
     except TypeError:
         return "Ошибка вызова инструмента %s: неверные аргументы" % name
     except Exception as exc:
