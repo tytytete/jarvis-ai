@@ -6,6 +6,7 @@
 import base64
 import datetime
 import html as html_lib
+import io
 import json
 import os
 import re
@@ -299,13 +300,25 @@ def _look_at_screen(question=""):
             pass
 
 
+def _screen_data_url(path):
+    """Ограничиваем размер Retina-снимка, сохраняя цвет мелкого текста."""
+    try:
+        from PIL import Image
+    except ImportError:
+        with open(path, "rb") as f:
+            return "data:image/png;base64," + base64.b64encode(f.read()).decode("ascii")
+    with Image.open(path) as image:
+        image.thumbnail((1920, 1440), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        image.convert("RGB").save(buf, "JPEG", quality=88, subsampling=0)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 def _look_at_screen_vision():
     """Скриншот как изображение — для моделей со зрением (без OCR)."""
     path = _screenshot()
     try:
-        with open(path, "rb") as f:
-            encoded = base64.b64encode(f.read()).decode("ascii")
-        data_url = "data:image/png;base64," + encoded
+        data_url = _screen_data_url(path)
         _emit_image(data_url)
         return {
             "__image__": data_url,

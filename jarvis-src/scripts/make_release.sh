@@ -32,6 +32,8 @@ rsync -a \
     --exclude='*.log' \
     --exclude='.DS_Store' \
     --exclude='dist' \
+    --exclude='config/memory.sqlite3*' \
+    --exclude='config/timers.sqlite3*' \
     --exclude='config/.env' \
     --exclude='github_token.txt' \
     --exclude='api токен.txt' \

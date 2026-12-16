@@ -29,3 +29,7 @@ voice.mp3
 # Локальный .app-бандл (содержит абсолютный путь машины; генерируется scripts/make_mac_app.sh)
 Jarvis.app/
 dist/
+
+# Личные таймеры и напоминания
+/config/timers.sqlite3*
+/config/memory.sqlite3*

@@ -135,6 +135,24 @@
   .modelRow .idx { color: var(--dim); font-size: 11px; width: 14px; text-align: right; }
   .modelRow button { background: none; border: 1px solid var(--line); border-radius: 6px; color: var(--dim); cursor: pointer; padding: 4px 8px; }
   .modelRow button:hover { color: var(--text); border-color: var(--accent); }
+  #timers { max-height: 27vh; overflow: auto; background: var(--panel); }
+  .timer { display: flex; gap: 8px; align-items: center; padding: 9px 16px;
+           border-bottom: 1px solid var(--line); flex-wrap: wrap; font-size: 13px; }
+  .timer span { flex: 1; min-width: 100px; overflow-wrap: anywhere; }
+  .timer time { color: var(--accent); font-size: 16px; font-variant-numeric: tabular-nums; }
+  .timer button { background: var(--panel2); border: 1px solid var(--line); border-radius: 6px;
+                  font: inherit; padding: 4px 8px; color: var(--text); cursor: pointer; }
+  .timer button:hover { border-color: var(--accent); }
+  .timer button:disabled { opacity: .5; }
+  #memory button { background: var(--panel); border: 1px solid var(--line); color: var(--accent);
+    padding: 5px 9px; border-radius: 6px; cursor: pointer; font: inherit; font-size: 12px; }
+  #memory button:hover { border-color: var(--accent); }
+  #memory button:disabled { opacity: .45; cursor: default; }
+  #memory label { display: block; margin: 7px 0; font-size: 13px; }
+  #memoryList article { border-top: 1px solid var(--line); padding: 10px 0; }
+  #memoryList p { overflow-wrap: anywhere; margin: 4px 0 8px; font-size: 13px; }
+  #memory button.danger { color: #ffa59a; }
+  #memoryStatus { min-height: 16px; color: var(--ok); }
 </style>
 </head>
 <body>
@@ -152,9 +170,10 @@
     <div id="coreModel"></div>
   </div>
   <div id="chatWrap">
+    <div id="timers" aria-label="Таймеры и напоминания"></div>
     <div id="chat"><div class="msg sys">Джарвис онлайн. Напиши команду или вопрос.</div></div>
     <div id="inputRow">
-      <input id="input" placeholder="например: открой терминал / который час / загугли погоду" autocomplete="off">
+      <input id="input" placeholder="Например, таймер на пять минут или напомни в 18:00 о встрече" autocomplete="off">
       <button id="send">Отправить</button>
     </div>
   </div>
@@ -164,6 +183,23 @@
   <button class="close" id="closeSettings">&times;</button>
   <h2>Конфигурация</h2>
   <div class="hint">Сохраняется в .env и config/settings.json, применяется без перезапуска.</div>
+
+  <div class="group" id="memory">
+    <h3>Память</h3>
+    <div class="hint">Изменения применяются сразу. Записи хранятся на этом устройстве. До трёх подходящих фактов могут попасть в запрос к модели.</div>
+    <label><input type="checkbox" id="memEnabled"> Использовать память</label>
+    <label><input type="checkbox" id="memAuto"> Запоминать короткие факты из моих реплик</label>
+    <div class="field modelRow">
+      <input id="memBody" maxlength="200" placeholder="Например, я работаю над игрой в Roblox" aria-label="Новая запись">
+      <button id="memAdd">Добавить</button>
+    </div>
+    <div id="memoryStatus" class="hint" role="status"></div>
+    <div id="memoryList"></div>
+    <button id="memPrev">Назад</button>
+    <button id="memNext">Далее</button>
+    <button id="memClear" class="danger">Очистить память</button>
+    <div class="hint">Выключение памяти сохраняет записи. Удаление записей не стирает сообщения из открытого чата.</div>
+  </div>
 
   <div class="group">
     <h3>Нейросеть (Slow-Path)</h3>
@@ -179,6 +215,7 @@
     <div class="field">
       <label>Таймаут, сек (LLM_TIMEOUT)</label>
       <input id="cfgTimeout" type="number" min="5" max="300">
+      <div class="hint">Для запросов со снимком экрана тайм-аут составляет не менее 105 секунд.</div>
     </div>
     <div class="field">
       <label>Модели со зрением (через запятую)</label>
@@ -364,10 +401,53 @@ input.addEventListener('keydown', e => { if (e.key === 'Enter') send(); });
 
 // --- опрос состояния ядра ---
 const labels = {idle: 'Системы в норме', thinking: 'Обработка…', speaking: 'Голосовой ответ'};
+const timers = document.getElementById('timers');
+function renderTimers(items) {
+  const active = new Set();
+  for (const item of items) {
+    const id = 'timer-' + item.id;
+    active.add(id);
+    let row = document.getElementById(id);
+    if (!row) {
+      row = document.createElement('div');
+      row.id = id;
+      row.className = 'timer';
+      row.append(document.createElement('span'), document.createElement('time'));
+      for (const label of ['Пауза', '+1 мин', 'Отменить']) {
+        const button = document.createElement('button');
+        button.textContent = label;
+        button.onclick = async () => {
+          const verb = label === 'Пауза' ? (row.dataset.paused === 'true' ? 'возобнови' : 'приостанови')
+                     : label === 'Отменить' ? 'отмени' : 'продли';
+          const text = verb + ' ' + item.kind + ' номер ' + item.id + (verb === 'продли' ? ' на минуту' : '');
+          button.disabled = true;
+          try {
+            const r = await fetch('/api/command', {method:'POST', headers:{'Content-Type':'application/json'},
+                                                   body:JSON.stringify({text})});
+            if (!r.ok) throw Error();
+          } catch {
+            addMsg('Не удалось изменить таймер. Проверь связь с Джарвисом.', 'jarvis');
+          } finally { button.disabled = false; }
+        };
+        row.append(button);
+      }
+      timers.append(row);
+    }
+    row.dataset.paused = String(item.paused);
+    row.querySelector('span').textContent = item.title + ' №' + item.id;
+    row.querySelector('button').textContent = item.paused ? 'Продолжить' : 'Пауза';
+    const sec = item.seconds;
+    row.querySelector('time').textContent = (item.paused ? 'Ⅱ ' : '') +
+      [Math.floor(sec/3600), Math.floor(sec/60)%60, sec%60].map(n => String(n).padStart(2,'0')).join(':');
+  }
+  for (const row of [...timers.children]) if (!active.has(row.id)) row.remove();
+}
+
 async function poll() {
   try {
     const r = await fetch('/api/state');
     const j = await r.json();
+    renderTimers(j.timers || []);
     state = busy ? 'thinking' : j.state;
     hdrState.textContent = state;
     hdrModel.textContent = j.model || '—';
@@ -545,7 +625,62 @@ async function checkScreen(reset) {
   }
 }
 
+const mem = id => document.getElementById(id);
+let memoryOffset = 0;
+async function updateMemory(action = 'list', args = {}) {
+  const status = mem('memoryStatus');
+  try {
+    const response = await fetch('/api/memory', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action, offset:memoryOffset, ...args})});
+    const data = await response.json();
+    if (!response.ok) throw Error(data.error);
+    memoryOffset = data.offset;
+    mem('memEnabled').checked = data.enabled;
+    mem('memAuto').checked = data.auto;
+    for (const id of ['memAdd','memAuto','memBody']) mem(id).disabled = !data.enabled;
+    mem('memPrev').disabled = !data.offset;
+    mem('memNext').disabled = !data.more;
+    mem('memClear').disabled = !data.notes.length;
+    status.textContent = data.message || (data.notes.length ? '' : 'Пока нет записей.');
+    if (action === 'save' && !args.id && data.notes.some(n => n.body === args.body)) mem('memBody').value = '';
+    const list = mem('memoryList');
+    list.replaceChildren();
+    for (const note of data.notes) {
+      const row = document.createElement('article');
+      const meta = document.createElement('div');
+      meta.className = 'hint';
+      meta.textContent = '№' + note.id + (note.manual ? ' · вручную' : ' · автоматически');
+      const text = document.createElement('p');
+      text.textContent = note.body;
+      const edit = document.createElement('button');
+      edit.textContent = 'Изменить';
+      edit.disabled = !data.enabled;
+      edit.onclick = () => {
+        const body = prompt('Изменить запись (до 200 символов)', note.body);
+        if (body && body !== note.body) updateMemory('save', {id:note.id, body});
+      };
+      const remove = document.createElement('button');
+      remove.className = 'danger';
+      remove.textContent = 'Забыть';
+      remove.onclick = () => updateMemory('delete', {id:note.id});
+      row.append(meta, text, edit, ' ', remove);
+      list.append(row);
+    }
+  } catch (e) { status.textContent = e.message || 'Не удалось открыть память.'; }
+}
+for (const [id, key] of [['memEnabled','enabled'],['memAuto','auto']]) {
+  mem(id).onchange = () => updateMemory(key, {value:mem(id).checked});
+}
+mem('memAdd').onclick = () => updateMemory('save', {body:mem('memBody').value.trim(), offset:0});
+mem('memPrev').onclick = () => updateMemory('list', {offset:memoryOffset-10});
+mem('memNext').onclick = () => updateMemory('list', {offset:memoryOffset+10});
+mem('memClear').onclick = () => {
+  if (confirm('Удалить все записи памяти на этом устройстве? Отменить это действие нельзя.'))
+    updateMemory('clear', {confirm:true});
+};
+
 async function loadConfig() {
+  updateMemory("list", {offset:0});
   const r = await fetch('/api/config');
   const j = await r.json();
   document.getElementById('cfgApiKey').value = j.env.ANYMODEL_API_KEY || '';

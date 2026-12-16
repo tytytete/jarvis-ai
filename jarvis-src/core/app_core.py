@@ -18,6 +18,8 @@ from core.config import (
 )
 from core.llm_client import LLMClient
 from core.router import Router
+from core.timers import Timers, notify_desktop
+from core.memory import Memory
 from core.system_mac import MacSystem
 from core.voice.tts import is_speaking, preload as tts_preload
 
@@ -43,6 +45,8 @@ class JarvisCore:
         self.voice = voice and bool(self.settings.get("tts_enabled"))
         self.history = []
         self.router = Router()
+        self.router.memory = Memory()
+        self.router.timers = Timers()
         self.system = MacSystem()
         self._llm_lock = threading.Lock()
         self.llm = LLMClient()
@@ -153,7 +157,7 @@ class JarvisCore:
             if not command:
                 continue
 
-            log.info("голосовая команда: %s", command)
+            log.info("Голосовая команда распознана")
             if self.router.route(command).get("intent") == Router.INTENT_EXIT:
                 log.info("голосовой выход — останавливаю прослушку")
                 self._disable_listening()
@@ -287,6 +291,13 @@ class JarvisCore:
         _write_json(APPS_PATH, {"aliases": clean})
         self.router.aliases = dict(clean)
         return clean
+
+    def on_alarm(self, message):
+        self.log_event("assistant", message, source="timer")
+        if self.voice:
+            from core.voice.tts import speak
+            speak(message)
+        notify_desktop(message)
 
     def preload_voice(self):
         if self.voice:

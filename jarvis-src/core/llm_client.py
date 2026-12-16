@@ -26,6 +26,21 @@ DEFAULT_VISION_MODELS = [
 DEFAULT_MODEL = "ds/deepseek-v4-flash"
 
 
+def _screen_question(text):
+    """Только явное обращение к текущему экрану, включая вопрос после команды."""
+    return bool(re.fullmatch(
+        r"(?:джарвис[, ]+)?(?:пожалуйста[, ]+)?"
+        r"(?:что (?:ты )?(?:видишь |сейчас )?на (?:моём |моем )?экране|"
+        r"посмотри на (?:мой )?экран(?:[ ,:—.?!-]+.+)?)"
+        r"[?.!]*", text.strip(), re.I))
+
+
+def _has_image(payload):
+    return any(isinstance(part, dict) and part.get("type") == "input_image"
+               for msg in payload.get("input", []) if isinstance(msg, dict)
+               for part in (msg.get("content") if isinstance(msg.get("content"), list) else []))
+
+
 def _looks_like_junk(text):
     if not text or not text.strip():
         return False
@@ -50,6 +65,7 @@ class LLMClient:
         self.api_key = api_key or os.getenv("ANYMODEL_API_KEY", "")
         self.timeout = int(timeout or os.getenv("LLM_TIMEOUT", "45"))
 
+        self.vision_timeout = max(self.timeout, 105)
         self.models = self._parse_models(
             model or os.getenv("ANYMODEL_MODEL", DEFAULT_MODEL),
             os.getenv("ANYMODEL_FALLBACK", "ds/deepseek-v4-pro,am/free"),
@@ -126,7 +142,10 @@ class LLMClient:
         url = self.base_url + "/responses"
         if on_delta:
             payload = dict(payload, stream=True)
-        data = json.dumps(payload).encode("utf-8")
+        image = _has_image(payload)
+        timeout = self.vision_timeout if image else self.timeout
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        started = time.monotonic()
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -137,7 +156,7 @@ class LLMClient:
         }
         try:
             req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 self._last_status = resp.status
                 self._last_error = None
                 if on_delta and "text/event-stream" in resp.headers.get("Content-Type", ""):
@@ -149,12 +168,18 @@ class LLMClient:
                 return self._post(payload)
             self._last_status = e.code
             self._last_error = self._friendly_error(e.code)
+        except TimeoutError:
+            self._last_status = None
+            self._last_error = f"Тайм-аут {'анализа снимка' if image else 'ответа модели'} ({timeout} с). Повтори запрос."
         except urllib.error.URLError as e:
             self._last_status = None
             self._last_error = f"сеть: {e.reason}"
-        except (TimeoutError, OSError, json.JSONDecodeError, ValueError) as e:
+        except (OSError, json.JSONDecodeError, ValueError) as e:
             self._last_status = None
             self._last_error = f"{type(e).__name__}: {e}"
+        finally:
+            log.info("API model=%s image=%s bytes=%d time=%.2fs status=%s",
+                     payload["model"], image, len(data), time.monotonic()-started, self._last_status)
         return None
 
     def _switch_right(self, source):
@@ -226,13 +251,17 @@ class LLMClient:
         # Только прямые просьбы посмотреть экран, без совпадений внутри других фраз.
         if (tool_executor and tools and self.is_vision_model() and
                 any(t.get("name") == "look_at_screen" for t in tools) and
-                re.fullmatch(r"(?:что (?:ты )?(?:видишь |сейчас )?на (?:моём |моем )?экране|"
-                             r"посмотри на (?:мой )?экран)[?.!]*", question.strip(), re.I)):
+                _screen_question(question)):
             shot = tool_executor("look_at_screen", {"question": question}, vision=True)
             if isinstance(shot, dict) and shot.get("__image__"):
                 content = [{"type": "input_text", "text": question},
                            {"type": "input_image", "image_url": shot["__image__"]}]
-                tools = None
+                # Сохраняем инструменты для составных поручений, но не снимаем экран повторно.
+                if re.search(r"\b(?:открой|нажми|запусти|закрой|найди|сделай|выполни|введи)\b", question, re.I):
+                    tools = [tool for tool in tools if tool.get("name") != "look_at_screen"]
+                else:
+                    tools = None
+                system_prompt = (system_prompt or "") + " Текущий снимок уже приложен. Ответь по нему."
         messages = list(history or []) + [{"role": "user", "content": content}]
 
         total_attempts = 0
@@ -354,6 +383,8 @@ class LLMClient:
         return f"Ошибка HTTP {code}."
 
     def _fallback_message(self):
+        if self._last_status is None and (self._last_error or "").startswith("Тайм-аут"):
+            return self._last_error
         if self._last_status in (401, 403, 429):
             return self._friendly_error(self._last_status)
         return "Сервис временно не отвечает. Повтори позже."

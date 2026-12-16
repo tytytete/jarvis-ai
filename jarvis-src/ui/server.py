@@ -10,6 +10,7 @@
 import json
 import os
 import threading
+import sqlite3
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -71,6 +72,7 @@ class Handler(BaseHTTPRequestHandler):
                 "model": core.llm.models[core.llm._model_idx],
                 "voice": core.voice,
                 "listening": core.listening_enabled,
+                "timers": core.router.timers.items(),
             })
         elif self.path.startswith("/api/config"):
             cfg = core.get_config()
@@ -105,11 +107,48 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _memory(self, data):
+        if self.headers.get("Origin") not in (f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"):
+            self._json({"error": "Открой настройки в окне Джарвиса."}, 403)
+            return
+        memory = core.router.memory
+        try:
+            action = data.get("action")
+            offset = max(0, min(int(data.get("offset", 0)), 10000000))
+            message = ""
+            revision = memory.revision
+            if action == "save":
+                key = int(data["id"]) if data.get("id") else None
+                message = memory.save(str(data["body"]), replace=key)
+            elif action == "delete":
+                message = memory.delete(int(data["id"]))
+            elif action == "clear" and data.get("confirm") is True:
+                memory.clear()
+                message = "Память очищена."
+                offset = 0
+            elif action in ("enabled", "auto") and isinstance(data.get("value"), bool):
+                memory.option(action, data["value"])
+            elif action != "list":
+                raise ValueError
+            if memory.revision != revision:
+                core.history.clear()
+            page = memory.page(offset)
+            if offset and not page["notes"]:
+                offset = 0
+                page = memory.page()
+            self._json(dict(page, offset=offset, message=message))
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            self._json({"error": "Проверь параметры записи."}, 400)
+        except sqlite3.Error:
+            self._json({"error": "Не удалось открыть память."}, 503)
+
     # --- POST --------------------------------------------------------------------
 
     def do_POST(self):
         data = self._read_body()
-        if self.path == "/api/screen-access":
+        if self.path == "/api/memory":
+            self._memory(data)
+        elif self.path == "/api/screen-access":
             from core.screen_access import ensure_access, reset_access, ScreenError
             reset = isinstance(data, dict) and data.get("reset") is True
             if reset and self.headers.get("Origin") != f"http://{HOST}:{PORT}":
@@ -216,6 +255,7 @@ def open_ui_window(url):
 
 def run(open_browser=True):
     server = ThreadingHTTPServer((HOST, PORT), Handler)
+    core.router.timers.start(core.on_alarm)
     threading.Thread(target=core.preload_voice, daemon=True).start()
     url = f"http://{HOST}:{PORT}"
     print(f"Джарвис UI: {url}  (Ctrl+C — выход)")
@@ -225,6 +265,9 @@ def run(open_browser=True):
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nСервер остановлен.")
+    finally:
+        core.router.timers.close()
+        server.server_close()
 
 
 if __name__ == "__main__":
